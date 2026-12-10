@@ -109,7 +109,11 @@ Rules that keep it honest:
   reference set to the *current* snapshot (that is the time-travel window —
   `test_a_retained_snapshots_files_survive_a_compaction`), and never let a
   partially-read manifest reach the delete list
-  (`test_an_unreadable_manifest_deletes_nothing`).
+  (`test_an_unreadable_manifest_deletes_nothing`). The reference set comes from
+  the metadata loaded at the start of the table, so before deleting it asks the
+  catalog again and deletes nothing without an answer
+  (`test_a_catalog_lost_after_the_load_deletes_nothing`,
+  `test_a_file_committed_since_the_load_is_not_deleted`).
 - **The verifier never deletes, and never passes vacuously.** A box is armed on
   the strength of `verify.py`, so it calls `find_orphans` and never
   `sweep_table` — `ORPHAN_SWEEP_MODE=delete` must not leak into it
@@ -123,14 +127,15 @@ Rules that keep it honest:
 - **An unavailable catalog is retried; a lost race is not.** `commit_swap`
   re-offers the finished rewrite to a catalog that did not answer (connection
   error, 5xx) because the rewrite is the expensive half and the commit is one
-  HTTP call. It must never retry a lost race (`_LOST_RACE` — since pyiceberg
-  0.12.0 that is `CommitFailedException` *or* the `ValidationException` raised
-  by pyiceberg's own inner retry), and must never rebase the swap onto a
+  HTTP call. It must never retry a lost race (`_LOST_RACE`), and must never rebase the swap onto a
   snapshot a concurrent writer produced — the swap is
   `delete(ALWAYS_TRUE) + append`, so that would drop their rows
   (`test_a_concurrent_write_during_the_retry_is_not_clobbered` for our retry,
   `test_the_inner_retry_does_not_clobber_a_concurrent_writer` for pyiceberg's).
-  Both types must stay classified as `conflict`, never `failed`: contention is
+  Pyiceberg's own retry does rebase, and misses a racing delete in a snapshot
+  labelled `append` or `replace`, so `_without_inner_retry` turns it off for the
+  swap (`test_a_racing_delete_is_not_undone_whatever_its_label`). Both
+  `_LOST_RACE` types must stay classified as `conflict`, never `failed`: contention is
   normal and must not page. On a state-unknown 5xx it re-reads the table
   before believing the commit failed.
 - **Safe skips, checked before any write.** Tables with delete files
@@ -141,7 +146,8 @@ Rules that keep it honest:
   no equality deletes, every data file's sequence number above every delete's,
   all of them resolved, and no live position delete naming a live data file,
   because DuckDB applies those by path. A read error stays `failed`, never a
-  skip) and tables whose manifest entries
+  skip; a manifest that reads but that PyIceberg cannot parse,
+  `UndecodableManifest`, is a skip here and a refusal in the sweep) and tables whose manifest entries
   PyIceberg mis-decodes (DuckDB's Iceberg writer — `status` holds the snapshot id, `sequence_number`
   is null, so the swap's delete manifest is rejected at commit) are skipped for
   compaction but still get (metadata-only) snapshot expiry. Both gates run
@@ -153,4 +159,6 @@ Rules that keep it honest:
   (`test_unrewritable_manifest_is_reported_even_when_not_a_candidate`).
 - **Direct S3 IO.** `table.io` is replaced with a direct-credential
   `PyArrowFileIO` after `load_table()` to sidestep Lakekeeper's forced
-  `S3V4RestSigner` (a known PyIceberg async-s3fs bug).
+  `S3V4RestSigner` (a known PyIceberg async-s3fs bug). `table.refresh()` puts
+  the catalog's IO back, and that one needs `s3fs`, which the image lacks: use
+  `_refresh`.

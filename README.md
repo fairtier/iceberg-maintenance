@@ -59,10 +59,9 @@ corrupted data).
 > A box lost a finished 1.4 GiB rewrite to a single `Connection refused` while
 > Lakekeeper was crashlooping, and it became 1.4 GiB of orphans no OSS tool can
 > sweep. Two things the retry will not do: retry a **lost race**
-> (`CommitFailedException`, or the `ValidationException` pyiceberg's own inner
-> retry raises when it refuses to rebase — the rewrite is stale, yield), or
-> re-aim the swap
-> at a snapshot a **concurrent writer** produced (the swap is
+> (`CommitFailedException` — the rewrite is stale, yield; pyiceberg's own inner
+> retry, which would rebase instead, is switched off for the swap), or re-aim
+> the swap at a snapshot a **concurrent writer** produced (the swap is
 > `delete(ALWAYS_TRUE) + append`, and rebasing it onto someone else's snapshot
 > would silently drop their rows). A `500`/`502`/`504` says *state unknown*, so
 > the retry re-reads the table first: if the swap landed and only the response
@@ -90,6 +89,12 @@ else is JVM — so `orphans.py` does it, written as a set of refusals:
   errors, an empty reference set, or a location shallow enough to be a bucket
   root ends the sweep for that table having deleted nothing. There is no
   partial-knowledge path that deletes.
+- **The catalog has the last word.** The table was loaded before compaction and
+  expiry ran, and manifests are read straight from object storage, so nothing
+  else would notice a catalog that went away halfway through. An armed sweep
+  asks it again just before deleting: no answer means nothing is deleted and
+  the run fails, and whatever was committed since the load is kept. (One question
+  per table per run. It is not repeated during a long delete pass.)
 - **Age, not just reachability.** Nothing younger than `ORPHAN_MIN_AGE_SECONDS`
   is ever removed: a concurrent writer's in-flight upload is unreferenced by
   construction, and the reference set is read *before* the listing.
@@ -178,6 +183,12 @@ armed run.
   number`), so compaction skips those tables — checked **before** any parquet
   is written, since discovering it at commit time means a whole table rewritten
   into orphan files for nothing. Snapshot expiry still runs.
+
+  One shape PyIceberg cannot parse at all: DuckDB 1.5.4 deleting from a table
+  partitioned by `(g)` and later by `(g, h)`, with data under both, writes a
+  manifest that names one partition field twice. Compaction counts that table as
+  `unsupported` and the orphan sweep refuses it, since what it references is
+  unknown.
 
   The check also runs **before the size gates**, so it is asked of every table
   and not only of the ones tonight's thresholds elected for a rewrite. Whether

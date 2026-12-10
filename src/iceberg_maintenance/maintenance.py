@@ -63,7 +63,7 @@ from pyiceberg.expressions import AlwaysTrue
 # NOTE: `_dataframe_to_data_files` and `_record_batches_from_scan_tasks_and_deletes`
 # (used via ArrowScan in stream_batches) are PyIceberg-internal (underscore)
 # helpers. Depending on them is deliberate and safe *because the version is
-# pinned* (pyproject.toml pins pyiceberg==0.11.1) — internals can't shift under
+# pinned* (pyproject.toml pins pyiceberg==0.12.0) — internals can't shift under
 # a frozen pin. `_dataframe_to_data_files` is the same function
 # `Table.overwrite` calls; we drive it directly to keep the parquet writing
 # OUTSIDE the transaction, which the public API does not allow and which the
@@ -81,6 +81,7 @@ from pyiceberg.manifest import (
     ManifestContent,
     ManifestEntryStatus,
 )
+from pyiceberg.table import TableProperties
 
 from . import orphans, telemetry
 from .config import MIB, Config, load_config
@@ -283,6 +284,9 @@ def delete_files_reason(table, snapshot) -> str | None:
     else is a skip. The delete files are read only for a table that passed the
     rest, which would otherwise be exempt.
 
+    A manifest PyIceberg cannot parse at all is a reason too: nobody can say what
+    its deletes apply to, and it will be just as unreadable tomorrow.
+
     Read errors deliberately propagate: `run_operation` records them as `failed`,
     the run exits non-zero, and nothing has been written.
     """
@@ -298,7 +302,11 @@ def delete_files_reason(table, snapshot) -> str | None:
         if is_delete_manifest:
             reason = reason or f"manifest {name}"
             delete_sequences.append(manifest.sequence_number)
-        for entry in manifest.fetch_manifest_entry(io=table.io, discard_deleted=False):
+        try:
+            entries = orphans.manifest_entries(manifest, table.io)
+        except orphans.UndecodableManifest as exc:
+            return f"has a {manifest.content.name.lower()} manifest nobody can check: {exc}"
+        for entry in entries:
             content = entry.data_file.content
             if is_delete_manifest or content != DataFileContent.DATA:
                 reason = reason or f"entry in {name}"
@@ -378,17 +386,12 @@ def unrewritable_manifest_reason(table, snapshot) -> str | None:
     return None
 
 
-# A lost commit race arrives as one of two types since pyiceberg 0.12.0, and
-# they mean the same thing to us. `CommitFailedException` is the catalog
-# refusing our requirements. `ValidationException` is 0.12.0's own retry
-# (Transaction.commit_transaction re-offers a failed commit up to
-# `commit.retry.num-retries` times) refusing to rebase the swap: before each
-# re-offer it refreshes and runs `_validate_concurrency`, and because our
-# delete predicate is ALWAYS_TRUE at serializable isolation, *any* data file a
-# concurrent writer added is a conflict. That is the same verdict
-# `commit_swap` reaches on its own — see its docstring — so the race is still
-# never retried and a concurrent writer's rows are never dropped; only the
-# exception type differs.
+# A lost commit race: the catalog refused our requirements
+# (`CommitFailedException`), or PyIceberg's own validation found a conflicting
+# concurrent write (`ValidationException`). The second can only come from the
+# retry inside `commit_transaction`, which `_without_inner_retry` turns off for
+# the swap. It stays here because it would mean the same thing: yield, retry
+# tomorrow, never report it as `failed`.
 _LOST_RACE = (CommitFailedException, ValidationException)
 
 
@@ -429,6 +432,43 @@ def _swap_already_landed(table, data_files) -> bool:
     return live == written
 
 
+def _refresh(table) -> None:
+    """`table.refresh()` that keeps the direct-credential IO.
+
+    PyIceberg's own also swaps in the catalog's FileIO, which under Lakekeeper
+    is one this image cannot load (see `direct_s3_io`).
+    """
+    io = table.io
+    try:
+        table.refresh()
+    finally:
+        table.io = io
+
+
+def _without_inner_retry(table) -> None:
+    """Make PyIceberg offer the next commit once, in this process only.
+
+    Since 0.12.0 a transaction answers `CommitFailedException` by refreshing and
+    rebasing onto the new head, if its own validation sees no conflict. For the
+    swap that validation is not enough: it looks for new delete files only in
+    snapshots labelled `delete` or `overwrite`, so one committed under any other
+    label is rebased over and its rows come back. The refresh also replaces
+    `table.io`, which turned an ordinary lost race into a `failed` run.
+
+    The knob is a table property, so it is set on the metadata in memory. A
+    commit sends its own updates and nothing else: the property never reaches
+    the catalog.
+    """
+    table.metadata = table.metadata.model_copy(
+        update={
+            "properties": {
+                **table.metadata.properties,
+                TableProperties.COMMIT_NUM_RETRIES: "0",
+            }
+        }
+    )
+
+
 def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
     """Commit the rewrite; retry a catalog that is merely unavailable.
 
@@ -448,8 +488,8 @@ def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
     - **It does not retry a lost race.** `_LOST_RACE` means a concurrent dlt
       load advanced the branch; the rewrite is stale by definition and
       yielding is correct (the caller reports `conflict` and the next night
-      retries). Since pyiceberg 0.12.0 the same verdict can be reached one
-      layer down, as a `ValidationException` — see the `_LOST_RACE` note.
+      retries). PyIceberg's own retry would rebase instead of yielding, so it
+      is switched off — see `_without_inner_retry`.
     - **It does not re-aim the swap at a table that moved.** The swap is
       `delete(ALWAYS_TRUE) + append(our files)`, which is only safe against the
       snapshot it was planned on. Refreshing onto a snapshot a *concurrent*
@@ -463,6 +503,7 @@ def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
     """
     last: Exception | None = None
     for attempt in range(1, max(cfg.commit_max_attempts, 1) + 1):
+        _without_inner_retry(table)
         try:
             with table.transaction() as tx:
                 tx.delete(delete_filter=AlwaysTrue())
@@ -488,7 +529,7 @@ def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
             )
             time.sleep(delay)
             try:
-                table.refresh()
+                _refresh(table)
             except _UNAVAILABLE_CATALOG as refresh_exc:
                 # Still down. Nothing to learn from the table yet — go straight
                 # to the next attempt, which will fail the same way and sleep

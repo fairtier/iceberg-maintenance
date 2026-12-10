@@ -2,6 +2,7 @@
 in-memory OpenTelemetry SDK to assert against."""
 
 import dataclasses
+import os
 
 import pyarrow
 import pyarrow.parquet as pq
@@ -24,8 +25,10 @@ from pyiceberg.manifest import (
     ManifestWriterV2,
     write_manifest_list,
 )
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.table.snapshots import Operation, Snapshot, Summary
 from pyiceberg.table.update import AddSnapshotUpdate, SetSnapshotRefUpdate
+from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
 
 from iceberg_maintenance.config import MIB, Config
@@ -152,6 +155,7 @@ def commit_delete_file(
     entry_content=None,
     manifest_content=ManifestContent.DELETES,
     removed=False,
+    operation=Operation.DELETE,
     summary=None,
     spell=lambda path: path,
 ):
@@ -244,7 +248,7 @@ def commit_delete_file(
                     sequence_number=sequence_number,
                     timestamp_ms=parent.timestamp_ms + 1,
                     manifest_list=f"{location}.avro",
-                    summary=Summary(Operation.DELETE, **(summary or {})),
+                    summary=Summary(operation, **(summary or {})),
                     schema_id=tbl.schema().schema_id,
                 )
             ),
@@ -256,6 +260,62 @@ def commit_delete_file(
         ),
     )
     tbl.refresh()
+
+
+def garble_partition_names(tbl):
+    """Make the current snapshot's delete manifest one PyIceberg cannot parse.
+
+    DuckDB 1.5.4 writes this on a table partitioned by (g), then by (g, h), with
+    data under both: the delete manifest's partition struct names one field
+    twice. PyIceberg cannot write that, so the second name is overwritten with
+    the first, of the same length, in the finished file.
+    """
+    manifest = next(
+        m
+        for m in tbl.current_snapshot().manifests(tbl.io)
+        if m.content == ManifestContent.DELETES
+    )
+    spec = PartitionSpec(
+        PartitionField(2, 1000, IdentityTransform(), "identity_g_2"),
+        PartitionField(3, 1001, IdentityTransform(), "identity_h_3"),
+        spec_id=tbl.spec().spec_id,
+    )
+
+    class _Writer(ManifestWriterV2):
+        def content(self):
+            return ManifestContent.DELETES
+
+    (entry,) = manifest.fetch_manifest_entry(tbl.io)
+    data_file = DataFile.from_args(
+        content=entry.data_file.content,
+        file_path=entry.data_file.file_path,
+        file_format=entry.data_file.file_format,
+        partition=Record(0, 0),
+        record_count=entry.data_file.record_count,
+        file_size_in_bytes=entry.data_file.file_size_in_bytes,
+    )
+    data_file.spec_id = spec.spec_id
+    os.remove(manifest.manifest_path)
+    with _Writer(
+        spec,
+        tbl.schema(),
+        tbl.io.new_output(manifest.manifest_path),
+        manifest.added_snapshot_id,
+        "null",
+    ) as writer:
+        writer.add_entry(
+            ManifestEntry.from_args(
+                status=ManifestEntryStatus.ADDED,
+                snapshot_id=manifest.added_snapshot_id,
+                sequence_number=manifest.sequence_number,
+                file_sequence_number=manifest.sequence_number,
+                data_file=data_file,
+            )
+        )
+    with open(manifest.manifest_path, "r+b") as file:
+        garbled = file.read().replace(b"identity_h_3", b"identity_g_2")
+        file.seek(0)
+        file.write(garbled)
 
 
 def append_rows(tbl, ids):

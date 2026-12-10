@@ -29,6 +29,11 @@ written as a set of refusals:
     listing that errors, an empty reference set, a location shallow enough to
     be a bucket root — all of them end the sweep for that table with nothing
     deleted. There is no partial-knowledge path that deletes.
+  * **The catalog has the last word.** The table was loaded before compaction
+    and expiry ran, and its manifests are read from object storage, so a
+    catalog that stopped answering halfway goes unnoticed. An armed sweep
+    therefore asks it again just before deleting (`_still_orphans`): no answer,
+    no delete, and whatever was committed since the load is kept.
   * **Age, not just reachability.** A file younger than
     `orphan_min_age_seconds` is never touched, whatever the manifests say,
     because a concurrent writer's in-flight upload is by definition not
@@ -49,7 +54,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from pyarrow.fs import FileSelector, FileType
-from pyiceberg.manifest import ManifestFile
+from pyiceberg.exceptions import NoSuchTableError
+from pyiceberg.manifest import ManifestEntry, ManifestFile
 
 from . import telemetry
 from .config import MIB, Config
@@ -80,6 +86,29 @@ _SLASHES = re.compile(r"/+")
 
 class SweepRefused(Exception):
     """A guard said no. Carries the sentence an operator reads; deletes nothing."""
+
+
+class UndecodableManifest(Exception):
+    """A manifest that was read in full but that PyIceberg cannot parse."""
+
+
+def manifest_entries(manifest: ManifestFile, io) -> list[ManifestEntry]:
+    """Every entry of a manifest, `DELETED` ones included.
+
+    Raises `UndecodableManifest` for the one shape known to defeat PyIceberg's
+    parser: DuckDB 1.5.4 deleting from a table partitioned by (g), then by
+    (g, h), writes a partition struct with the same field name twice. That is a
+    property of the table, the same tomorrow as tonight, so callers skip the
+    table. Anything else, a storage fault above all, propagates as it is.
+    """
+    try:
+        return manifest.fetch_manifest_entry(io=io, discard_deleted=False)
+    except ValueError as exc:
+        # PyIceberg has no type for it, only this wording.
+        if "multiple fields for name" not in str(exc):
+            raise
+        name = manifest.manifest_path.rsplit("/", 1)[-1]
+        raise UndecodableManifest(f"PyIceberg cannot decode {name} ({exc})") from exc
 
 
 @dataclass(frozen=True)
@@ -169,7 +198,7 @@ def referenced_files(table, io) -> set[str]:
             manifests[manifest.manifest_path] = manifest
     for path, manifest in manifests.items():
         refs.add(normalize(io, path))
-        for entry in manifest.fetch_manifest_entry(io=io, discard_deleted=False):
+        for entry in manifest_entries(manifest, io):
             refs.add(normalize(io, entry.data_file.file_path))
 
     return refs
@@ -207,7 +236,10 @@ def find_orphans(table, io, cfg: Config, now: float | None = None):
     location = table.location()
     _guard_location(io, location)
 
-    refs = referenced_files(table, io)
+    try:
+        refs = referenced_files(table, io)
+    except UndecodableManifest as exc:
+        raise SweepRefused(f"{exc}, so what it references is unknown") from exc
     if not refs:
         # A table with a location but no reachable file at all means we failed
         # to read the metadata, not that everything under it is garbage.
@@ -236,6 +268,34 @@ def find_orphans(table, io, cfg: Config, now: float | None = None):
     return fs, orphans, listed
 
 
+def _still_orphans(table, io, orphans: list[Orphan]) -> list[Orphan]:
+    """The orphans the catalog, asked again right now, still does not reference.
+
+    Reachability so far was judged on the metadata this run loaded, possibly a
+    whole rewrite ago. A file older than the age floor can have been committed
+    since (`add_files`), and a commit of our own whose response was lost can
+    have landed. So the delete list is checked against the current metadata too.
+
+    A catalog that does not answer raises, which the caller reports as a
+    failure with nothing deleted. A table that is gone is refused instead: a
+    dropped table may yet be undropped, and one created in its place is not the
+    one the orphans were judged against.
+    """
+    try:
+        current = table.catalog.load_table(table.name())
+    except NoSuchTableError as exc:
+        raise SweepRefused("the table was dropped during this run") from exc
+    if current.metadata.table_uuid != table.metadata.table_uuid:
+        raise SweepRefused("the table was replaced during this run")
+    if current.metadata_location == table.metadata_location:
+        return orphans
+    try:
+        refs = referenced_files(current, io)
+    except UndecodableManifest as exc:
+        raise SweepRefused(f"{exc}, so what it references is unknown") from exc
+    return [orphan for orphan in orphans if normalize_listed(orphan.path) not in refs]
+
+
 def sweep_table(table, io, cfg: Config, now: float | None = None) -> SweepResult:
     """Report — and, when armed, delete — this table's orphan files.
 
@@ -257,6 +317,8 @@ def sweep_table(table, io, cfg: Config, now: float | None = None) -> SweepResult
     ) as span:
         try:
             fs, orphans, listed = find_orphans(table, io, cfg, now=now)
+            if orphans and cfg.orphan_sweep_mode == MODE_DELETE:
+                orphans = _still_orphans(table, io, orphans)
         except SweepRefused as exc:
             span.set_attribute("iceberg.outcome", "skipped")
             return SweepResult(Outcome("skipped", f"orphan sweep skipped: {exc}"))
