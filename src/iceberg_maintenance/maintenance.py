@@ -39,6 +39,7 @@ platform repo.
 import gc
 import itertools
 import logging
+import math
 import os
 import time
 import uuid
@@ -469,6 +470,52 @@ def _without_inner_retry(table) -> None:
     )
 
 
+# Marks the snapshot a rewrite ends with, in its summary.
+_COMPACTED = {"iceberg-maintenance.compacted": "true"}
+
+
+def _just_compacted(snapshot) -> bool:
+    """Whether nothing was written since this job last rewrote the table."""
+    summary = snapshot.summary
+    return summary is not None and all(
+        summary.additional_properties.get(key) == value
+        for key, value in _COMPACTED.items()
+    )
+
+
+def _by_partition(table, tasks) -> list[list]:
+    """The tasks, with those of one partition together, in scan order otherwise.
+
+    Files written under an older partition spec are one group: which partitions
+    of the current spec their rows belong to is unknown before they are read.
+    """
+    current = table.spec().spec_id
+    groups: dict[object, list] = {}
+    for task in tasks:
+        key = task.file.partition if task.file.spec_id == current else None
+        groups.setdefault(key, []).append(task)
+    return list(groups.values())
+
+
+def _small_files_saved(groups, cfg: Config) -> int:
+    """At most how many files a rewrite could save by merging small ones.
+
+    A data file holds one partition, so each partition with small files keeps at
+    least one, and more if they don't fit into one rewrite chunk. For files of an
+    older spec this is too hopeful, which can cost one rewrite: after it, every
+    file is under the current spec.
+    """
+    saved = 0
+    for group in groups:
+        sizes = [
+            task.file.file_size_in_bytes
+            for task in group
+            if task.file.file_size_in_bytes < cfg.small_file_max_bytes
+        ]
+        saved += len(sizes) - math.ceil(sum(sizes) / cfg.rewrite_chunk_bytes)
+    return saved
+
+
 def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
     """Commit the rewrite; retry a catalog that is merely unavailable.
 
@@ -507,7 +554,7 @@ def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
         try:
             with table.transaction() as tx:
                 tx.delete(delete_filter=AlwaysTrue())
-                with tx._append_snapshot_producer({}) as append_files:
+                with tx._append_snapshot_producer(_COMPACTED) as append_files:
                     for data_file in data_files:
                         append_files.append_data_file(data_file)
             return attempt
@@ -654,6 +701,29 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
             f"healthy ({len(sizes)} files, {small} small, {total / MIB:.1f} MiB)",
         )
 
+    # Many small files are not a problem a rewrite can always solve: a table with
+    # one small file in each of 400 partitions comes out exactly as it went in, and
+    # would be back the next night. Both questions are about that. The estimate
+    # cannot answer alone, because how small a full chunk gets on disk is only
+    # known once it is written.
+    if _just_compacted(snapshot):
+        return Outcome(
+            "healthy",
+            f"healthy (nothing written since the last compaction; {len(sizes)} files, "
+            f"{small} small, {total / MIB:.1f} MiB)",
+        )
+    groups = _by_partition(table, tasks)
+    saved = _small_files_saved(groups, cfg)
+    span.set_attribute("iceberg.compaction.small.mergeable", saved)
+    # N small files in one partition merge into one, so this asks of an
+    # unpartitioned table nothing that MIN_INPUT_FILES didn't already.
+    if saved < max(cfg.min_input_files - 1, 1):
+        return Outcome(
+            "healthy",
+            f"healthy ({len(sizes)} files, {small} small, {total / MIB:.1f} MiB, in "
+            f"{len(groups)} partition(s); a rewrite would save {saved} at most)",
+        )
+
     # Write-amplification gate (NOT a memory gate — the rewrite below is O(1) in
     # table size). Whole-table overwrite rewrites *every* file, so skip when the
     # small files are only a sliver of a big, already-compacted table: rewriting
@@ -710,6 +780,10 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
     data_files = []
     pending = []
     pending_bytes = 0
+    # Written since the last progress report. Partitions are flushed one by one,
+    # and a table of a thousand small ones is not worth a thousand log lines.
+    unreported_rows = 0
+    unreported_bytes = 0
 
     # Progress, not decoration: the whole rewrite is one long silent stretch,
     # and when the 2026-07-31 run was OOM-killed mid-table the log did not even
@@ -731,11 +805,12 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
     ) as rewrite_span:
 
         def _flush():
-            nonlocal pending, pending_bytes
+            nonlocal pending, pending_bytes, unreported_rows, unreported_bytes
             if not pending:
                 return
             chunk = pyarrow.Table.from_batches(pending)
-            chunk_rows, chunk_bytes = chunk.num_rows, pending_bytes
+            unreported_rows += chunk.num_rows
+            unreported_bytes += pending_bytes
             pending = []
             pending_bytes = 0
             data_files.extend(
@@ -748,6 +823,13 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
                 )
             )
             del chunk
+            if unreported_bytes >= cfg.rewrite_chunk_bytes:
+                _report()
+
+        def _report():
+            nonlocal unreported_rows, unreported_bytes
+            if not unreported_rows:
+                return
             release_memory()
             log.info(
                 "%s: %d data file(s) written", ".".join(table.name()), len(data_files)
@@ -758,18 +840,25 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
             rewrite_span.add_event(
                 "chunk written",
                 {
-                    "iceberg.compaction.chunk.rows": chunk_rows,
-                    "iceberg.compaction.chunk.bytes": chunk_bytes,
+                    "iceberg.compaction.chunk.rows": unreported_rows,
+                    "iceberg.compaction.chunk.bytes": unreported_bytes,
                     "iceberg.compaction.output.files": len(data_files),
                 },
             )
+            unreported_rows = 0
+            unreported_bytes = 0
 
-        for batch in stream_batches(scan, tasks):
-            pending.append(batch)
-            pending_bytes += batch.nbytes
-            if pending_bytes >= cfg.rewrite_chunk_bytes:
-                _flush()
-        _flush()
+        # One partition at a time, and never two in one chunk: a chunk boundary
+        # inside a partition costs a file, and the files of one partition are
+        # spread over the whole scan.
+        for group in groups:
+            for batch in stream_batches(scan, group):
+                pending.append(batch)
+                pending_bytes += batch.nbytes
+                if pending_bytes >= cfg.rewrite_chunk_bytes:
+                    _flush()
+            _flush()
+        _report()
 
         written_bytes = sum(data_file.file_size_in_bytes for data_file in data_files)
         rewrite_span.set_attributes(
