@@ -31,6 +31,17 @@ For every table in the warehouse:
    every old data file, add the new ones) is a single atomic Iceberg
    transaction.
 
+   A rewrite also has to be worth it. A data file holds one partition, so a table
+   with one small file in each of 400 partitions would come out as it went in. The
+   job estimates how many files it could save at most, and leaves the table alone,
+   counted as healthy, if that is less than `MIN_INPUT_FILES - 1` (what
+   `MIN_INPUT_FILES` files of an unpartitioned table save). It also leaves a table
+   alone if nothing was written since it last compacted it, which the snapshot
+   summary records as `iceberg-maintenance.compacted`. So changed settings reach
+   such a table only after its next write. Data from before a table was
+   repartitioned is rewritten into the new partitions, which can leave more files
+   than there were; that happens once.
+
    > PyIceberg's own `scan.to_arrow_batch_reader()` is *not* lazy despite the
    > name: it `executor.map`s every data file up front and holds each finished
    > file's batches until the consumer catches up, i.e. O(table size). Using it

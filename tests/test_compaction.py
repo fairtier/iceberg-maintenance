@@ -9,10 +9,13 @@ rather than after a full rewrite.
 The warehouse fixture and the config factory live in conftest.py.
 """
 
+import datetime as dt
 import os
 from functools import partial
 from types import SimpleNamespace
 
+import pyarrow
+import pyarrow.parquet as pq
 import pytest
 import requests
 from conftest import (
@@ -35,6 +38,15 @@ from pyiceberg.manifest import (
     ManifestFile,
 )
 from pyiceberg.table.snapshots import Operation
+from pyiceberg.transforms import (
+    BucketTransform,
+    DayTransform,
+    HourTransform,
+    IdentityTransform,
+    MonthTransform,
+    TruncateTransform,
+    YearTransform,
+)
 
 from iceberg_maintenance import maintenance
 from iceberg_maintenance.maintenance import (
@@ -787,3 +799,213 @@ def test_an_evolved_table_without_delete_files_still_compacts(evolved, cfg):
     assert outcome.kind == "compacted", outcome
     evolved.refresh()
     assert _rows(evolved) == before
+
+
+@pytest.mark.parametrize(
+    ("column", "transform"),
+    [
+        ("date", YearTransform()),
+        ("date", MonthTransform()),
+        ("date", DayTransform()),
+        ("timestamp", YearTransform()),
+        ("timestamp", MonthTransform()),
+        ("timestamp", DayTransform()),
+        ("timestamp", HourTransform()),
+        ("id", BucketTransform(4)),
+        ("text", BucketTransform(4)),
+        ("date", BucketTransform(4)),
+        ("timestamp", BucketTransform(4)),
+        ("id", TruncateTransform(10)),
+        ("text", TruncateTransform(1)),
+    ],
+    ids=str,
+)
+def test_a_table_partitioned_by_a_transform_is_compacted(
+    warehouse, cfg, column, transform
+):
+    """Writing one needs `pyiceberg_core`, which only the extra installs.
+
+    Without it every night failed on such a table with NotInstalledError. The
+    data is written before the table is partitioned, so the compaction is the
+    first to compute a partition.
+    """
+    start = dt.datetime(2024, 11, 30, 22)
+    moments = [start + dt.timedelta(hours=7 * i) for i in range(40)]
+    rows = pyarrow.table(
+        {
+            "id": pyarrow.array(range(40), pyarrow.int64()),
+            "text": [f"{i % 3}-{i}" for i in range(40)],
+            "date": pyarrow.array(
+                [None, *(m.date() for m in moments[1:])], pyarrow.date32()
+            ),
+            "timestamp": pyarrow.array([None, *moments[1:]], pyarrow.timestamp("us")),
+        }
+    )
+    tbl = warehouse.create_table("ns.transformed", schema=rows.schema)
+    for offset in range(0, 40, 4):
+        tbl.append(rows.slice(offset, 4))
+    with tbl.update_spec() as update:
+        update.add_field(column, transform, "part")
+    before = _rows(tbl)
+
+    outcome = compact_table(tbl, tbl.io, cfg())
+
+    assert outcome.kind == "compacted", outcome
+    tbl.refresh()
+    assert _rows(tbl) == before
+    to_partition = transform.transform(tbl.schema().find_type(column))
+    to_internal = {
+        "date": lambda v: (v - dt.date(1970, 1, 1)).days,
+        "timestamp": lambda v: (
+            (v - dt.datetime(1970, 1, 1)) // dt.timedelta(microseconds=1)
+        ),
+    }.get(column, lambda v: v)
+    for task in tbl.scan().plan_files():
+        values = pq.read_table(task.file.file_path)[column].to_pylist()
+        partitions = {
+            None if v is None else to_partition(to_internal(v)) for v in values
+        }
+        assert partitions == {task.file.partition[0]}
+
+
+def _partitioned(warehouse, files_per_partition, column="g", transform=None):
+    """A table of 12 partitions, written by `files_per_partition` appends."""
+    rows = pyarrow.table(
+        {
+            "id": pyarrow.array(range(24), pyarrow.int64()),
+            "g": pyarrow.array([i % 12 for i in range(24)], pyarrow.int32()),
+            "day": pyarrow.array(
+                [dt.date(2024, 1 + i % 12, 1 + i % 2) for i in range(24)]
+            ),
+        }
+    )
+    tbl = warehouse.create_table("ns.partitioned", schema=rows.schema)
+    with tbl.update_spec() as update:
+        update.add_field(column, transform or IdentityTransform(), "part")
+    for _ in range(files_per_partition):
+        tbl.append(rows)
+    return tbl, rows
+
+
+def _head(tbl):
+    tbl.refresh()
+    return tbl.current_snapshot().snapshot_id
+
+
+@pytest.mark.parametrize(
+    ("column", "transform"),
+    [("g", IdentityTransform()), ("day", MonthTransform())],
+    ids=["plain-column", "month"],
+)
+def test_one_small_file_per_partition_is_healthy(warehouse, cfg, column, transform):
+    """A rewrite would write the same 12 files again, every night."""
+    tbl, _ = _partitioned(warehouse, 1, column, transform)
+    head = _head(tbl)
+    files = _files_on_disk(tbl)
+
+    outcome = compact_table(tbl, tbl.io, cfg())
+
+    assert outcome.kind == "healthy", outcome
+    assert _head(tbl) == head
+    assert _files_on_disk(tbl) == files
+
+
+@pytest.mark.parametrize(
+    ("column", "transform"),
+    [("g", IdentityTransform()), ("day", MonthTransform())],
+    ids=["plain-column", "month"],
+)
+def test_the_second_run_writes_nothing_to_a_partitioned_table(
+    warehouse, cfg, column, transform
+):
+    tbl, _ = _partitioned(warehouse, 3, column, transform)
+    before = _rows(tbl)
+    assert len(_data_files(tbl)) == 36
+
+    assert compact_table(tbl, tbl.io, cfg()).kind == "compacted"
+    head = _head(tbl)
+    files = _files_on_disk(tbl)
+    assert len(_data_files(tbl)) == 12
+    assert _rows(tbl)["id"] == before["id"]
+
+    # A fresh load, as the next night does it.
+    again = warehouse.load_table("ns.partitioned")
+    assert compact_table(again, again.io, cfg()).kind == "healthy"
+    assert _head(again) == head
+    assert _files_on_disk(again) == files
+
+
+def test_the_second_run_writes_nothing_when_full_chunks_stay_small(table, cfg):
+    """Data that compresses well: every output file is born small."""
+    on_disk = sum(t.file.file_size_in_bytes for t in table.scan().plan_files())
+    small_chunks = cfg(rewrite_chunk_bytes=on_disk // 7)
+    assert compact_table(table, table.io, small_chunks).kind == "compacted"
+    head = _head(table)
+    assert len(_data_files(table)) >= small_chunks.min_input_files
+
+    outcome = compact_table(table, table.io, cfg())
+
+    assert outcome.kind == "healthy", outcome
+    assert "nothing written since" in outcome.message
+    assert _head(table) == head
+
+
+def test_a_compacted_table_is_compacted_again_once_it_was_written_to(warehouse, cfg):
+    tbl, rows = _partitioned(warehouse, 2)
+    assert compact_table(tbl, tbl.io, cfg()).kind == "compacted"
+    tbl.refresh()
+    tbl.append(rows)
+
+    assert compact_table(tbl, tbl.io, cfg()).kind == "compacted"
+
+    tbl.refresh()
+    assert len(_data_files(tbl)) == 12
+    assert tbl.scan().to_arrow().num_rows == 72
+
+
+def test_a_chunk_does_not_split_a_partition_it_could_hold(warehouse, cfg):
+    """The files of a partition are spread over the scan; its rows must not be."""
+    partitions, rows_each = 4, 20_000
+    rows = pyarrow.table(
+        {
+            "id": pyarrow.array([0] * partitions * rows_each, pyarrow.int64()),
+            "g": pyarrow.array(
+                [g for g in range(partitions) for _ in range(rows_each)],
+                pyarrow.int32(),
+            ),
+        }
+    )
+    tbl = warehouse.create_table("ns.spread", schema=rows.schema)
+    with tbl.update_spec() as update:
+        update.add_identity("g")
+    for _ in range(4):
+        tbl.append(rows)
+    one_partition = 4 * rows.nbytes // partitions
+
+    outcome = compact_table(
+        tbl, tbl.io, cfg(rewrite_chunk_bytes=one_partition * 5 // 4)
+    )
+
+    assert outcome.kind == "compacted", outcome
+    tbl.refresh()
+    assert len(_data_files(tbl)) == partitions
+    assert tbl.scan().to_arrow().num_rows == 4 * partitions * rows_each
+
+
+def test_files_from_before_a_coarser_partitioning_are_merged(warehouse, cfg):
+    """By day, then by month: the days of one month belong in one file."""
+    days = [dt.date(2024, 1, 1) + dt.timedelta(days=i) for i in range(60)]
+    rows = pyarrow.table({"id": range(60), "day": days})
+    tbl = warehouse.create_table("ns.coarser", schema=rows.schema)
+    with tbl.update_spec() as update:
+        update.add_field("day", DayTransform(), "by_day")
+    tbl.append(rows)
+    with tbl.update_spec() as update:
+        update.remove_field("by_day")
+        update.add_field("day", MonthTransform(), "by_month")
+
+    assert compact_table(tbl, tbl.io, cfg()).kind == "compacted"
+
+    tbl.refresh()
+    assert len(_data_files(tbl)) == 2
+    assert _rows(tbl)["id"] == list(range(60))

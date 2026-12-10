@@ -25,9 +25,19 @@ jobs:
       - name: ty check
         run: uv run ty check
 
+  # On both architectures the image ships for: pyarrow and pyiceberg-core are
+  # native wheels, and the tests are what loads them.
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
