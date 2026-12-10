@@ -9,6 +9,7 @@ rather than after a full rewrite.
 The warehouse fixture and the config factory live in conftest.py.
 """
 
+import os
 from functools import partial
 from types import SimpleNamespace
 
@@ -19,21 +20,23 @@ from conftest import (
     ROWS_PER_FILE,
     append_rows,
     commit_delete_file,
+    garble_partition_names,
     replace_rows,
 )
 from pyiceberg.exceptions import (
     CommitFailedException,
     CommitStateUnknownException,
-    ValidationException,
 )
 from pyiceberg.expressions import AlwaysTrue
+from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import (
     DataFileContent,
     ManifestContent,
     ManifestFile,
 )
-from pyiceberg.table import TableProperties
+from pyiceberg.table.snapshots import Operation
 
+from iceberg_maintenance import maintenance
 from iceberg_maintenance.maintenance import (
     compact_table,
     delete_files_reason,
@@ -46,6 +49,14 @@ from iceberg_maintenance.maintenance import (
 
 def _data_files(tbl) -> list[str]:
     return [task.file.file_path for task in tbl.scan().plan_files()]
+
+
+def _files_on_disk(tbl) -> set[str]:
+    return {
+        os.path.join(root, name)
+        for root, _, names in os.walk(tbl.location())
+        for name in names
+    }
 
 
 def _rows(tbl) -> dict:
@@ -268,15 +279,9 @@ def test_a_lost_commit_race_is_not_retried(table, cfg, monkeypatch):
     """A concurrent writer advanced the branch: the rewrite is stale by
     definition, so yield rather than insist.
 
-    Counted in *our* attempts, not in catalog calls. Since pyiceberg 0.12.0 a
-    failed commit is re-offered inside `Transaction.commit_transaction`
-    (`commit.retry.num-retries`, default 4) before it ever reaches us, so one
-    attempt of ours is `1 + num_retries` calls. What this pins is that
-    `commit_swap` adds no attempts of its own on top: were it retrying, five
-    attempts would be five times this number.
+    One catalog call in all: neither `commit_swap` nor the retry inside
+    PyIceberg's `commit_transaction` may offer it again.
     """
-    per_attempt = 1 + TableProperties.COMMIT_NUM_RETRIES_DEFAULT
-
     state = _flaky_commit(
         monkeypatch, fail_times=99, exc=CommitFailedException("someone else won")
     )
@@ -285,7 +290,7 @@ def test_a_lost_commit_race_is_not_retried(table, cfg, monkeypatch):
     with pytest.raises(CommitFailedException):
         compact_table(table, table.io, cfg(commit_max_attempts=5))
 
-    assert state["calls"] == per_attempt
+    assert state["calls"] == 1
 
 
 def test_the_inner_retry_does_not_clobber_a_concurrent_writer(
@@ -296,15 +301,10 @@ def test_the_inner_retry_does_not_clobber_a_concurrent_writer(
     `test_a_concurrent_write_during_the_retry_is_not_clobbered` guards the
     retry *we* wrote. Since 0.12.0 there is a second one underneath it: on
     `CommitFailedException` the transaction refreshes and rebuilds the swap
-    against whatever the branch head is now — which is precisely the rebase
-    `commit_swap` refuses to do, and with `delete(ALWAYS_TRUE)` it would drop
-    the concurrent writer's rows.
-
-    It does not, because 0.12.0 validates before it rebuilds: our delete
-    predicate is ALWAYS_TRUE at serializable isolation, so any data file added
-    in the meantime is a conflict and the attempt ends as a
-    `ValidationException`. This test is what says so out loud — if a future
-    bump loosens that validation, the rows disappear here first.
+    against whatever the branch head is now, which is the rebase `commit_swap`
+    refuses to do. With `delete(ALWAYS_TRUE)` it would drop the concurrent
+    writer's rows. `_without_inner_retry` turns it off; if a future bump moves
+    that knob, this test and the next are what notice.
     """
     import pyarrow
 
@@ -325,7 +325,7 @@ def test_the_inner_retry_does_not_clobber_a_concurrent_writer(
     )
     state["armed"] = True
 
-    with pytest.raises(ValidationException):
+    with pytest.raises(CommitFailedException):
         compact_table(table, table.io, cfg(commit_max_attempts=1))
 
     # The rewrite yielded before the rebase: one call, and their row is live.
@@ -333,6 +333,132 @@ def test_the_inner_retry_does_not_clobber_a_concurrent_writer(
     table.refresh()
     assert 999_999 in _rows(table)["id"]
     assert len(_rows(table)["id"]) == FILES * ROWS_PER_FILE + 1
+
+
+@pytest.mark.parametrize("operation", list(Operation))
+def test_a_racing_delete_is_not_undone_whatever_its_label(
+    evolved, cfg, warehouse, monkeypatch, operation
+):
+    """A delete committed while the rewrite streams makes the rewrite stale.
+
+    PyIceberg's retry looks for such deletes only in snapshots labelled
+    `delete` or `overwrite`, and rebases the swap over any other.
+    """
+    real = maintenance._dataframe_to_data_files
+    raced = []
+
+    def racing(*args, **kwargs):
+        if not raced:
+            raced.append(warehouse.load_table("ns.evolved"))
+            commit_delete_file(raced[0], operation=operation)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(maintenance, "_dataframe_to_data_files", racing)
+
+    with pytest.raises(CommitFailedException):
+        compact_table(evolved, evolved.io, cfg())
+
+    evolved.refresh()
+    assert evolved.current_snapshot() == raced[0].current_snapshot()
+
+
+class _ForeignIO(PyArrowFileIO):
+    """What a catalog that forces `py-io-impl` hands out: an IO we cannot use."""
+
+    def new_input(self, location):
+        raise ModuleNotFoundError("No module named 's3fs'")
+
+    new_output = delete = new_input
+
+
+def _catalog_hands_out_a_foreign_io(monkeypatch):
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    original = SqlCatalog.load_table
+
+    def load_table(self, identifier):
+        loaded = original(self, identifier)
+        loaded.io = _ForeignIO()
+        return loaded
+
+    monkeypatch.setattr(SqlCatalog, "load_table", load_table)
+
+
+def test_a_lost_race_is_a_conflict_whatever_io_the_catalog_hands_out(
+    table, cfg, monkeypatch
+):
+    """A refresh on the way to the verdict must not turn it into `failed`."""
+    table.io = PyArrowFileIO()
+
+    def concurrent_append():
+        other = table.catalog.load_table(table.name())
+        other.io = PyArrowFileIO()
+        other.append(other.scan(limit=1).to_arrow())
+
+    state = _flaky_commit(
+        monkeypatch,
+        fail_times=1,
+        exc=CommitFailedException("someone else won"),
+        before=concurrent_append,
+    )
+    state["armed"] = True
+    _catalog_hands_out_a_foreign_io(monkeypatch)
+
+    outcome = run_operation(
+        "ns.small_files",
+        "compact",
+        "compaction",
+        partial(compact_table, table, table.io, cfg()),
+    )
+
+    assert outcome.kind == "conflict", outcome
+
+
+def test_a_landed_commit_is_recognised_whatever_io_the_catalog_hands_out(
+    table, cfg, monkeypatch
+):
+    """`_swap_already_landed` reads manifests, right after a refresh."""
+    state = _flaky_commit(
+        monkeypatch,
+        fail_times=1,
+        apply_anyway=True,
+        exc=CommitStateUnknownException("504 from the catalog"),
+    )
+    state["armed"] = True
+    _catalog_hands_out_a_foreign_io(monkeypatch)
+
+    outcome = compact_table(table, PyArrowFileIO(), cfg(commit_max_attempts=5))
+
+    assert outcome.kind == "compacted", outcome
+    assert state["calls"] == 1
+
+
+def test_turning_off_the_inner_retry_never_reaches_the_catalog(table, cfg, warehouse):
+    assert compact_table(table, table.io, cfg()).kind == "compacted"
+    assert warehouse.load_table("ns.small_files").properties == {}
+    assert table.properties == {}
+
+
+def test_a_manifest_pyiceberg_cannot_parse_is_unsupported_not_failed(
+    evolved, cfg, warehouse
+):
+    """DuckDB's delete manifest on a table whose partitioning changed twice.
+
+    As `failed` it ended every nightly run non-zero and stopped the heartbeat
+    for the whole warehouse, for as long as the table existed.
+    """
+    commit_delete_file(evolved)
+    garble_partition_names(evolved)
+    files = _files_on_disk(evolved)
+
+    summary = maintain_warehouse(
+        warehouse, PyArrowFileIO(), cfg(orphan_sweep_mode="delete")
+    )
+
+    assert summary.errors == 0
+    assert summary.unsupported_tables == ["ns.evolved"]
+    assert summary.orphan_refused_tables == ["ns.evolved"]
+    assert _files_on_disk(evolved) == files
 
 
 def test_a_landed_commit_is_not_committed_twice(table, cfg, monkeypatch):

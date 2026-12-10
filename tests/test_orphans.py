@@ -20,8 +20,11 @@ The warehouse fixture and the config factory live in conftest.py.
 import os
 import time
 
+import pyarrow.parquet as pq
 import pytest
-from conftest import FILES
+from conftest import FILES, commit_delete_file, garble_partition_names
+from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.exceptions import CommitStateUnknownException, ServiceUnavailableError
 from pyiceberg.io.pyarrow import PyArrowFileIO
 
 from iceberg_maintenance import orphans
@@ -205,6 +208,130 @@ def test_an_unreadable_manifest_deletes_nothing(table, cfg, monkeypatch):
 
     with pytest.raises(OSError):
         find_orphans(table, _io(), cfg(orphan_sweep_mode="delete"), now=LATER)
+    assert os.path.exists(stray)
+
+
+def _catalog_goes_away(monkeypatch, exc=None):
+    """From here on the catalog answers nothing, though object storage still does."""
+
+    def unavailable(*args, **kwargs):
+        raise exc or ServiceUnavailableError("AuthorizationBackendError")
+
+    monkeypatch.setattr(SqlCatalog, "load_table", unavailable)
+    monkeypatch.setattr(SqlCatalog, "commit_table", unavailable)
+
+
+def _recommit_old_file(warehouse, path):
+    """Another writer adds a file that has been lying around for longer than the floor."""
+    other = warehouse.load_table("ns.small_files")
+    io = _io()
+    with io.new_output(path).create(overwrite=True) as stream:
+        pq.write_table(other.scan(limit=5).to_arrow(), stream)
+    other.add_files([path])
+
+
+def test_a_catalog_lost_after_the_load_deletes_nothing(table, cfg, monkeypatch):
+    """The sweep's picture of the table is as old as the load.
+
+    The manifests come straight from object storage, so nothing on the way to a
+    delete used to notice that the catalog had stopped answering.
+    """
+    stray = _stray(table)
+    _catalog_goes_away(monkeypatch)
+
+    with pytest.raises(ServiceUnavailableError):
+        sweep_table(table, _io(), cfg(orphan_sweep_mode="delete"), now=LATER)
+
+    assert os.path.exists(stray)
+
+
+def test_a_file_committed_since_the_load_is_not_deleted(table, cfg, warehouse):
+    """Old by mtime, unreferenced when the table was loaded, live now."""
+    adopted = _stray(table, "adopted.parquet")
+    stray = _stray(table)
+    _recommit_old_file(warehouse, adopted)
+
+    result = sweep_table(table, _io(), cfg(orphan_sweep_mode="delete"), now=LATER)
+
+    assert os.path.exists(adopted)
+    assert not os.path.exists(stray)
+    assert (result.files, result.deleted) == (1, 1)
+    table.refresh()
+    assert len(_rows(table)["id"]) == FILES * 500 + 5
+
+
+@pytest.mark.parametrize("gone", ["dropped", "replaced"])
+def test_a_table_that_is_no_longer_the_one_loaded_is_refused(
+    table, cfg, warehouse, gone
+):
+    """A dropped table can still be undropped; a new one may share the location."""
+    stray = _stray(table)
+    warehouse.drop_table("ns.small_files")
+    if gone == "replaced":
+        warehouse.create_table(
+            "ns.small_files", schema=table.schema(), location=table.location()
+        )
+
+    result = sweep_table(table, _io(), cfg(orphan_sweep_mode="delete"), now=LATER)
+
+    assert result.outcome.kind == "skipped", result.outcome
+    assert os.path.exists(stray)
+
+
+@pytest.mark.parametrize("landed", [False, True])
+def test_an_expiry_the_catalog_never_confirmed_releases_nothing(
+    table, cfg, warehouse, monkeypatch, landed
+):
+    """The catalog fails halfway through a table, at the expiry commit.
+
+    Whether the commit was applied or not, the sweep in the same run must not
+    act on it: a file only an expired snapshot reads is garbage only once the
+    catalog has said the snapshot is gone.
+    """
+    from iceberg_maintenance.maintenance import maintain_warehouse
+
+    assert compact_table(table, table.io, cfg()).kind == "compacted"
+    real_commit = SqlCatalog.commit_table
+
+    def lost_response(self, *args, **kwargs):
+        if landed:
+            real_commit(self, *args, **kwargs)
+        _catalog_goes_away(monkeypatch)
+        raise CommitStateUnknownException("504 from the catalog")
+
+    monkeypatch.setattr(SqlCatalog, "commit_table", lost_response)
+    before = {
+        os.path.join(root, name)
+        for root, _, names in os.walk(table.location())
+        for name in names
+    }
+
+    summary = maintain_warehouse(
+        warehouse,
+        _io(),
+        cfg(
+            min_input_files=99,
+            max_snapshot_age_ms=0,
+            min_snapshots_to_keep=1,
+            orphan_sweep_mode="delete",
+            orphan_min_age_seconds=-3600,
+        ),
+    )
+
+    assert summary.orphan_deleted == 0
+    assert summary.errors >= 1
+    assert all(os.path.exists(path) for path in before)
+
+
+def test_a_manifest_pyiceberg_cannot_parse_refuses_the_sweep(evolved, cfg):
+    """Its entries are unknown, so nothing under the location is known garbage."""
+    commit_delete_file(evolved)
+    garble_partition_names(evolved)
+    stray = _stray(evolved)
+
+    result = sweep_table(evolved, _io(), cfg(orphan_sweep_mode="delete"), now=LATER)
+
+    assert result.outcome.kind == "skipped", result.outcome
     assert os.path.exists(stray)
 
 
