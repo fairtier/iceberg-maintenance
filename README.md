@@ -174,6 +174,10 @@ armed run.
   chart value is `expiry.maxSnapshotAgeMs`, which the root chart has no per-box
   parameter for, and the box's Application self-heals, so a per-box override needs
   one added first.
+- **Tables with at least `MIN_INPUT_FILES` partitions, all small** — a rewrite
+  leaves one file per partition at best, so the result qualifies again and the
+  table is rewritten every night for nothing. Repartitioning a table can also
+  make the first rewrite end with more files than it started with.
 - **Tables whose manifests PyIceberg can't decode** — on tables written by
   DuckDB's Iceberg writer, PyIceberg reads the manifest *entry header* wrong:
   `status` comes back holding the snapshot id and `sequence_number` is `None`

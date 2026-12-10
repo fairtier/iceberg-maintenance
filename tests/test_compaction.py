@@ -9,10 +9,13 @@ rather than after a full rewrite.
 The warehouse fixture and the config factory live in conftest.py.
 """
 
+import datetime as dt
 import os
 from functools import partial
 from types import SimpleNamespace
 
+import pyarrow
+import pyarrow.parquet as pq
 import pytest
 import requests
 from conftest import (
@@ -35,6 +38,14 @@ from pyiceberg.manifest import (
     ManifestFile,
 )
 from pyiceberg.table.snapshots import Operation
+from pyiceberg.transforms import (
+    BucketTransform,
+    DayTransform,
+    HourTransform,
+    MonthTransform,
+    TruncateTransform,
+    YearTransform,
+)
 
 from iceberg_maintenance import maintenance
 from iceberg_maintenance.maintenance import (
@@ -787,3 +798,70 @@ def test_an_evolved_table_without_delete_files_still_compacts(evolved, cfg):
     assert outcome.kind == "compacted", outcome
     evolved.refresh()
     assert _rows(evolved) == before
+
+
+@pytest.mark.parametrize(
+    ("column", "transform"),
+    [
+        ("date", YearTransform()),
+        ("date", MonthTransform()),
+        ("date", DayTransform()),
+        ("timestamp", YearTransform()),
+        ("timestamp", MonthTransform()),
+        ("timestamp", DayTransform()),
+        ("timestamp", HourTransform()),
+        ("id", BucketTransform(4)),
+        ("text", BucketTransform(4)),
+        ("date", BucketTransform(4)),
+        ("timestamp", BucketTransform(4)),
+        ("id", TruncateTransform(10)),
+        ("text", TruncateTransform(1)),
+    ],
+    ids=str,
+)
+def test_a_table_partitioned_by_a_transform_is_compacted(
+    warehouse, cfg, column, transform
+):
+    """Writing one needs `pyiceberg_core`, which only the extra installs.
+
+    Without it every night failed on such a table with NotInstalledError. The
+    data is written before the table is partitioned, so the compaction is the
+    first to compute a partition.
+    """
+    start = dt.datetime(2024, 11, 30, 22)
+    moments = [start + dt.timedelta(hours=7 * i) for i in range(40)]
+    rows = pyarrow.table(
+        {
+            "id": pyarrow.array(range(40), pyarrow.int64()),
+            "text": [f"{i % 3}-{i}" for i in range(40)],
+            "date": pyarrow.array(
+                [None, *(m.date() for m in moments[1:])], pyarrow.date32()
+            ),
+            "timestamp": pyarrow.array([None, *moments[1:]], pyarrow.timestamp("us")),
+        }
+    )
+    tbl = warehouse.create_table("ns.transformed", schema=rows.schema)
+    for offset in range(0, 40, 4):
+        tbl.append(rows.slice(offset, 4))
+    with tbl.update_spec() as update:
+        update.add_field(column, transform, "part")
+    before = _rows(tbl)
+
+    outcome = compact_table(tbl, tbl.io, cfg())
+
+    assert outcome.kind == "compacted", outcome
+    tbl.refresh()
+    assert _rows(tbl) == before
+    to_partition = transform.transform(tbl.schema().find_type(column))
+    to_internal = {
+        "date": lambda v: (v - dt.date(1970, 1, 1)).days,
+        "timestamp": lambda v: (
+            (v - dt.datetime(1970, 1, 1)) // dt.timedelta(microseconds=1)
+        ),
+    }.get(column, lambda v: v)
+    for task in tbl.scan().plan_files():
+        values = pq.read_table(task.file.file_path)[column].to_pylist()
+        partitions = {
+            None if v is None else to_partition(to_internal(v)) for v in values
+        }
+        assert partitions == {task.file.partition[0]}

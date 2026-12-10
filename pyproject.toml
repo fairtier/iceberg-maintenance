@@ -12,7 +12,11 @@ dependencies = [
     # shift under it. Bump deliberately (and revisit the internal import) — see
     # the long note in compact_table for why the public streaming `overwrite`
     # that 0.12.0 added is NOT a replacement for it.
-    "pyiceberg[pyarrow]==0.12.0",
+    #
+    # The `pyiceberg-core` extra computes partition values for the year, month,
+    # day, hour, bucket and truncate transforms. Without it PyIceberg reads such
+    # a table but cannot write it, so every compaction of one fails.
+    "pyiceberg[pyarrow,pyiceberg-core]==0.12.0",
     # Imported directly (maintenance.py builds the streamed chunks and releases
     # the arena between tables). Provided transitively by pyiceberg[pyarrow]
     # above; declared here because we import it by name. Left unpinned so uv
