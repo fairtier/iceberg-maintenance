@@ -81,8 +81,8 @@ def test_a_live_file_in_the_orphan_set_fails(swept, warehouse, cfg, monkeypatch)
     live = next(iter(swept.scan().plan_files())).file.file_path
 
     def sweep_the_live_one(table, io, cfg, now=None):
-        fs, _, listed = find_orphans(table, io, cfg, now=now)
-        return fs, [Orphan(_fs_path(io, live), 1024)], listed
+        fs, _, listed, unexamined = find_orphans(table, io, cfg, now=now)
+        return fs, [Orphan(_fs_path(io, live), 1024)], listed, unexamined
 
     monkeypatch.setattr(verify, "find_orphans", sweep_the_live_one)
 

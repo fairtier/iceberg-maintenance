@@ -48,6 +48,7 @@ from .orphans import (
     normalize,
     normalize_listed,
     referenced_files,
+    spellings,
 )
 
 # How many rows `--read-back` pulls before it is satisfied. This is a proof
@@ -77,6 +78,7 @@ class TableReport:
     live: int = 0
     orphans: int = 0
     orphan_bytes: int = 0
+    unexamined: int = 0
     by_prefix: dict[str, list[int]] = field(default_factory=dict)
     refused: str = ""
 
@@ -110,20 +112,23 @@ def inspect_table(table, io, cfg: Config) -> tuple[TableReport, object | None]:
     """
     report = TableReport(name=".".join(table.name()))
     try:
-        fs, found, listed = find_orphans(table, io, cfg)
+        fs, found, listed, unexamined = find_orphans(table, io, cfg)
     except SweepRefused as exc:
         report.refused = str(exc)
         return report, None
 
     refs = referenced_files(table, io)
     orphan_set = {normalize_listed(orphan.path) for orphan in found}
-    live = {normalize(io, path) for path in live_data_files(table)}
+    # Every key a live reference may name: a file is live under either.
+    live_paths = live_data_files(table)
+    live = set().union(*(spellings(io, path) for path in live_paths))
 
     report.listed = listed
     report.referenced = len(refs)
-    report.live = len(live)
+    report.live = len(live_paths)
     report.orphans = len(found)
     report.orphan_bytes = sum(orphan.size for orphan in found)
+    report.unexamined = len(unexamined)
 
     location = normalize(io, table.location())
     for orphan in found:
@@ -154,12 +159,12 @@ def inspect_table(table, io, cfg: Config) -> tuple[TableReport, object | None]:
     )
 
     if table.metadata_location:
-        metadata = normalize(io, table.metadata_location)
+        metadata = spellings(io, table.metadata_location)
         report.checks.append(
             Check(
                 "current metadata.json is not an orphan",
-                metadata not in orphan_set,
-                metadata,
+                not metadata & orphan_set,
+                table.metadata_location,
             )
         )
 
@@ -171,21 +176,23 @@ def inspect_table(table, io, cfg: Config) -> tuple[TableReport, object | None]:
         return report, fs
 
     if snapshot.manifest_list:
-        manifest_list = normalize(io, snapshot.manifest_list)
+        manifest_list = spellings(io, snapshot.manifest_list)
         report.checks.append(
             Check(
                 "current manifest list is not an orphan",
-                manifest_list not in orphan_set,
-                manifest_list,
+                not manifest_list & orphan_set,
+                snapshot.manifest_list,
             )
         )
-    manifests = {normalize(io, m.manifest_path) for m in snapshot.manifests(io=io)}
-    swept_manifests = manifests & orphan_set
+    manifest_paths = [m.manifest_path for m in snapshot.manifests(io=io)]
+    swept_manifests = [
+        path for path in manifest_paths if spellings(io, path) & orphan_set
+    ]
     report.checks.append(
         Check(
             "current manifests are not orphans",
             not swept_manifests,
-            f"{len(swept_manifests)} of {len(manifests)} would be deleted",
+            f"{len(swept_manifests)} of {len(manifest_paths)} would be deleted",
         )
     )
     return report, fs
@@ -304,6 +311,11 @@ def print_report(report: TableReport) -> None:
         f"  orphans (unreachable, aged)  : {report.orphans}  "
         f"{_human(report.orphan_bytes)}"
     )
+    if report.unexamined:
+        print(
+            f"  kept, key not comparable     : {report.unexamined}  "
+            "('?', '#', a tab or newline; never deleted)"
+        )
     for prefix, (count, size) in sorted(report.by_prefix.items()):
         print(f"    {prefix:<24}   : {count:>8}  {_human(size)}")
 

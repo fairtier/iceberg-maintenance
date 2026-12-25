@@ -113,7 +113,13 @@ Rules that keep it honest:
   the metadata loaded at the start of the table, so before deleting it asks the
   catalog again and deletes nothing without an answer
   (`test_a_catalog_lost_after_the_load_deletes_nothing`,
-  `test_a_file_committed_since_the_load_is_not_deleted`).
+  `test_a_file_committed_since_the_load_is_not_deleted`). Keys are opaque
+  strings: never compare a reference only through `parse_location` /
+  `normalize`, which read it as a URL and cut it at `?` or `#` (a live
+  `x#1.parquet` was deleted that way). References go in under `spellings`, a
+  listed key that does not `round_trips` is kept and reported, and a location
+  that does not is refused
+  (`test_a_live_file_whose_key_is_not_a_url_survives_an_armed_sweep`).
 - **The verifier never deletes, and never passes vacuously.** A box is armed on
   the strength of `verify.py`, so it calls `find_orphans` and never
   `sweep_table` — `ORPHAN_SWEEP_MODE=delete` must not leak into it

@@ -41,6 +41,14 @@ written as a set of refusals:
   * **A blast-radius cap.** At most `orphan_max_deletes` files per table per
     run, logged when it bites — a bug that mistakes the live set for orphans
     costs a bounded number of files and gets a night to be noticed in.
+  * **Keys are compared as they are.** PyIceberg parses a location as a URL,
+    which cuts it at `?` or `#` and drops tabs and newlines, so
+    `s3://b/t/data/x#1.parquet` came out as `b/t/data/x`: the live file under
+    that key looked unreferenced and was deleted. A reference is now counted
+    under both its literal key and PyIceberg's reading of it, a listed key
+    that does not come back unchanged through that reading is kept and
+    reported rather than judged, and a table whose location does not is
+    refused.
   * **Off unless armed.** `dry-run` measures and reports; only `delete` acts.
 
 Design notes and the operational sequence live in
@@ -82,6 +90,9 @@ MODES = (MODE_OFF, MODE_DRY_RUN, MODE_DELETE)
 _MIN_LOCATION_DEPTH = 3
 
 _SLASHES = re.compile(r"/+")
+
+# A URI scheme (RFC 3986), which is what `normalize_literal` cuts off.
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 
 
 class SweepRefused(Exception):
@@ -126,13 +137,15 @@ class SweepResult:
     `files`/`bytes` are what was *found* — they are the standing reclaimable
     figure a dry run exists to publish, and they stay meaningful once the sweep
     is armed (found-but-capped is a real state). `deleted` is what actually
-    went.
+    went. `unexamined` counts the files kept because their key cannot be
+    compared exactly (`find_orphans`); they are in neither of the others.
     """
 
     outcome: "Outcome"
     files: int = 0
     bytes: int = 0
     deleted: int = 0
+    unexamined: int = 0
 
 
 def normalize(io, location: str) -> str:
@@ -147,6 +160,47 @@ def normalize(io, location: str) -> str:
     """
     _, _, path = io.parse_location(location, io.properties)
     return _SLASHES.sub("/", path).strip("/")
+
+
+def normalize_literal(io, location: str) -> str:
+    """`normalize`, but taking the location's characters as they are.
+
+    `parse_location` reads a location as a URL: it cuts the path at the first
+    `?` or `#` and drops tabs and newlines. An object key is not a URL and may
+    hold any of them, and the writer that named the file stored it under its
+    literal key. So this cuts off `scheme://` by hand and keeps everything
+    after it. A location with no scheme goes through `normalize`, which treats
+    it as a local path without parsing it as a URL.
+    """
+    scheme, sep, rest = location.partition("://")
+    if not sep or not _SCHEME.fullmatch(scheme):
+        return normalize(io, location)
+    if scheme.lower() in ("hdfs", "viewfs"):
+        # parse_location leaves the namenode out of the path for these.
+        _, slash, path = rest.partition("/")
+        rest = slash + path
+    return _SLASHES.sub("/", rest).strip("/")
+
+
+def spellings(io, location: str) -> set[str]:
+    """Every key a reference may name: its literal key and PyIceberg's reading.
+
+    The two differ only for a location holding `?`, `#` or a control
+    character, and then which object an engine opens depends on the engine
+    (Iceberg's Java S3FileIO cuts at `?` and `#` as PyIceberg does). A file is
+    live if any engine can read it through the reference, so both count.
+    """
+    return {normalize(io, location), normalize_literal(io, location)}
+
+
+def round_trips(io, scheme: str, listed_path: str) -> bool:
+    """Whether a listed key comes back unchanged through `parse_location`.
+
+    One that does not (`?`, `#`, a tab or newline in it) is a key PyIceberg,
+    and so the reference set, may spell differently. It can be compared with
+    no reference exactly, so the sweep never judges it orphaned.
+    """
+    return normalize(io, f"{scheme}://{listed_path}") == normalize_listed(listed_path)
 
 
 def normalize_listed(path: str) -> str:
@@ -181,25 +235,25 @@ def referenced_files(table, io) -> set[str]:
 
     # The current metadata JSON and every previous one the table still lists.
     if table.metadata_location:
-        refs.add(normalize(io, table.metadata_location))
+        refs |= spellings(io, table.metadata_location)
     for entry in metadata.metadata_log:
-        refs.add(normalize(io, entry.metadata_file))
+        refs |= spellings(io, entry.metadata_file)
 
     # Puffin statistics, table- and partition-level.
     for stat in (*metadata.statistics, *metadata.partition_statistics):
-        refs.add(normalize(io, stat.statistics_path))
+        refs |= spellings(io, stat.statistics_path)
 
     # Manifest lists, manifests, and the data/delete files the manifests name.
     manifests: dict[str, ManifestFile] = {}
     for snapshot in metadata.snapshots:
         if snapshot.manifest_list:
-            refs.add(normalize(io, snapshot.manifest_list))
+            refs |= spellings(io, snapshot.manifest_list)
         for manifest in snapshot.manifests(io=io):
             manifests[manifest.manifest_path] = manifest
     for path, manifest in manifests.items():
-        refs.add(normalize(io, path))
+        refs |= spellings(io, path)
         for entry in manifest_entries(manifest, io):
-            refs.add(normalize(io, entry.data_file.file_path))
+            refs |= spellings(io, entry.data_file.file_path)
 
     return refs
 
@@ -209,6 +263,15 @@ def _guard_location(io, location: str) -> None:
     normalized = normalize(io, location)
     if not normalized:
         raise SweepRefused("table location is empty")
+    if normalized != normalize_literal(io, location):
+        # The listing would start from PyIceberg's reading of the location:
+        # for `s3://b/wh/t#2` that is `b/wh/t`, another table's directory,
+        # every file of which this table's metadata does not reference.
+        raise SweepRefused(
+            f"table location {location!r} holds a character PyIceberg reads "
+            "as part of a URL ('?', '#', a tab or newline), so its listing "
+            "would not be the table's own"
+        )
     depth = len(normalized.split("/"))
     if depth < _MIN_LOCATION_DEPTH:
         raise SweepRefused(
@@ -219,7 +282,11 @@ def _guard_location(io, location: str) -> None:
 
 
 def find_orphans(table, io, cfg: Config, now: float | None = None):
-    """`(filesystem, orphans, listed)` — files under the location nothing reaches.
+    """`(filesystem, orphans, listed, unexamined)` — files under the location nothing reaches.
+
+    `unexamined` are the files old enough and seemingly unreferenced whose key
+    does not round-trip through `parse_location` (`round_trips`): kept, never
+    orphans, and returned so the caller can report them.
 
     `now` is injectable so a test can age files without sleeping.
 
@@ -250,6 +317,7 @@ def find_orphans(table, io, cfg: Config, now: float | None = None):
 
     cutoff = now - cfg.orphan_min_age_seconds
     orphans: list[Orphan] = []
+    unexamined: list[str] = []
     listed = 0
     for info in fs.get_file_info(FileSelector(path, recursive=True)):
         # Directories are dropped: object stores have none, and on a local
@@ -264,8 +332,11 @@ def find_orphans(table, io, cfg: Config, now: float | None = None):
         # may know better, decide.
         if info.mtime_ns is None or info.mtime_ns / 1e9 > cutoff:
             continue
+        if not round_trips(io, scheme, info.path):
+            unexamined.append(info.path)
+            continue
         orphans.append(Orphan(info.path, info.size or 0))
-    return fs, orphans, listed
+    return fs, orphans, listed, unexamined
 
 
 def _still_orphans(table, io, orphans: list[Orphan]) -> list[Orphan]:
@@ -316,7 +387,7 @@ def sweep_table(table, io, cfg: Config, now: float | None = None) -> SweepResult
         },
     ) as span:
         try:
-            fs, orphans, listed = find_orphans(table, io, cfg, now=now)
+            fs, orphans, listed, unexamined = find_orphans(table, io, cfg, now=now)
             if orphans and cfg.orphan_sweep_mode == MODE_DELETE:
                 orphans = _still_orphans(table, io, orphans)
         except SweepRefused as exc:
@@ -331,12 +402,30 @@ def sweep_table(table, io, cfg: Config, now: float | None = None) -> SweepResult
                 "iceberg.orphans.listed": listed,
                 "iceberg.orphans.files": len(orphans),
                 "iceberg.orphans.bytes": total_bytes,
+                "iceberg.orphans.unexamined": len(unexamined),
             }
         )
+        kept = ""
+        if unexamined:
+            shown = ", ".join(repr(path) for path in sorted(unexamined)[:5])
+            kept = (
+                f"; kept {len(unexamined)} file(s) whose key cannot be compared "
+                f"exactly ('?', '#', a tab or newline in it): {shown}"
+            )
+            log.warning(
+                "%s: orphan sweep kept %d unreferenced-looking file(s) unexamined, "
+                "their key does not survive URL parsing: %s",
+                ".".join(table.name()),
+                len(unexamined),
+                shown,
+            )
 
         if not orphans:
             span.set_attribute("iceberg.outcome", "clean")
-            return SweepResult(Outcome("clean", f"no orphan files ({listed} listed)"))
+            return SweepResult(
+                Outcome("clean", f"no orphan files ({listed} listed){kept}"),
+                unexamined=len(unexamined),
+            )
 
         age_days = cfg.orphan_min_age_seconds / 86400
         found = (
@@ -347,9 +436,10 @@ def sweep_table(table, io, cfg: Config, now: float | None = None) -> SweepResult
         if cfg.orphan_sweep_mode != MODE_DELETE:
             span.set_attribute("iceberg.outcome", "orphans")
             return SweepResult(
-                Outcome("orphans", f"DRY RUN: would delete {found}"),
+                Outcome("orphans", f"DRY RUN: would delete {found}{kept}"),
                 files=len(orphans),
                 bytes=total_bytes,
+                unexamined=len(unexamined),
             )
 
         deleted, deleted_bytes = _delete(table, fs, orphans, cfg)
@@ -361,11 +451,12 @@ def sweep_table(table, io, cfg: Config, now: float | None = None) -> SweepResult
             Outcome(
                 "swept",
                 f"deleted {deleted} orphan file(s), {deleted_bytes / MIB:.1f} MiB "
-                f"reclaimed (found {found})",
+                f"reclaimed (found {found}){kept}",
             ),
             files=len(orphans),
             bytes=total_bytes,
             deleted=deleted,
+            unexamined=len(unexamined),
         )
 
 

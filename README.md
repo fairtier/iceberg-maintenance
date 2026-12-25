@@ -112,6 +112,15 @@ else is JVM — so `orphans.py` does it, written as a set of refusals:
 - **A blast-radius cap.** `ORPHAN_MAX_DELETES` files per table per run. It
   truncates rather than aborts (the next run takes the rest) and logs when it
   bites — a silent cap reads as "swept clean" when it is not.
+- **Keys are compared as they are.** PyIceberg reads a location as a URL,
+  which cuts it at `?` or `#` and drops tabs and newlines: before 0.13.1 a
+  reference to `s3://b/t/data/x#1.parquet` reached the reference set as
+  `b/t/data/x`, so the live file looked unreferenced and an armed sweep deleted
+  it. A reference now counts under its literal key *and* under PyIceberg's
+  reading of it; a listed key that PyIceberg would read as something else is
+  never judged (kept, and named in the outcome and a warning); and a table
+  whose location holds such a character is refused, because its listing would
+  start in another directory.
 - **Off unless armed.** The default is `dry-run`: it measures and reports.
   `ORPHAN_SWEEP_MODE=delete` is a deliberate, per-deployment decision taken
   after a run's report has been read **and the live set has been checked
@@ -357,7 +366,7 @@ iceberg.maintenance.run
     │   └── iceberg.compact.commit               (rows, bytes, files so far)
     ├── iceberg.expire_snapshots               iceberg.outcome, snapshot counts
     └── iceberg.sweep_orphans                  iceberg.orphans.mode/listed/
-                                                 files/bytes/deleted
+                                                 files/bytes/deleted/unexamined
 ```
 
 Catalog HTTP calls (Lakekeeper, the OAuth token endpoint) are traced too, via
