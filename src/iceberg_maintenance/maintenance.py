@@ -1054,6 +1054,7 @@ def run_sweep(name, table, s3_io, cfg: Config, summary: "RunSummary") -> Outcome
     summary.orphan_files += result.files
     summary.orphan_bytes += result.bytes
     summary.orphan_deleted += result.deleted
+    summary.orphan_unexamined += result.unexamined
     # A refused table is the sweep's own silent-failure shape. It is not an
     # error (refusing is the correct, conservative answer to a manifest that
     # will not parse or a location that looks like a bucket root), and the run
@@ -1100,6 +1101,10 @@ class RunSummary:
     orphan_files: int = 0
     orphan_bytes: int = 0
     orphan_deleted: int = 0
+    # Unreferenced-looking files the sweep would not judge because their key
+    # does not survive URL parsing ("?", "#", tab, CR, LF). Kept, and left
+    # out of orphan_files/orphan_bytes, so they are counted on their own.
+    orphan_unexamined: int = 0
     # Tables whose sweep refused to run at all (see run_sweep). Named, not
     # just counted, for the same reason `unsupported_tables` is.
     orphan_refused_tables: list[str] = field(default_factory=list)
@@ -1242,6 +1247,11 @@ def write_textfile(path: str, summary: RunSummary, cfg: Config) -> None:
         "last clean run actually removed. Zero in dry-run mode by design.\n"
         "# TYPE iceberg_maintenance_orphan_files_deleted gauge\n"
         f"iceberg_maintenance_orphan_files_deleted {summary.orphan_deleted}\n"
+        "# HELP iceberg_maintenance_orphan_files_unexamined Unreferenced-looking "
+        "files the sweep kept unjudged because their key holds a character a URL "
+        "parser drops or cuts at ('?', '#', tab, CR, LF). Never deleted.\n"
+        "# TYPE iceberg_maintenance_orphan_files_unexamined gauge\n"
+        f"iceberg_maintenance_orphan_files_unexamined {summary.orphan_unexamined}\n"
         "# HELP iceberg_maintenance_orphan_sweep_armed 1 when the sweep is armed "
         "to delete on this box, 0 when it only reports. Arming is a per-box "
         "decision taken after a live-set proof.\n"
@@ -1295,13 +1305,15 @@ def main() -> int:
                     "iceberg.orphans.files": summary.orphan_files,
                     "iceberg.orphans.bytes": summary.orphan_bytes,
                     "iceberg.orphans.deleted": summary.orphan_deleted,
+                    "iceberg.orphans.unexamined": summary.orphan_unexamined,
                     "iceberg.orphans.refused": summary.orphan_refused,
                     "iceberg.outcome": run_outcome,
                 }
             )
             log.info(
                 "done: %d tables scanned, %d errors, %d un-compactable%s, "
-                "%d orphan file(s) / %.1f MiB unreachable (%d deleted, mode=%s)%s",
+                "%d orphan file(s) / %.1f MiB unreachable (%d deleted, mode=%s), "
+                "%d kept unexamined%s",
                 summary.tables,
                 summary.errors,
                 summary.unsupported,
@@ -1312,6 +1324,7 @@ def main() -> int:
                 summary.orphan_bytes / MIB,
                 summary.orphan_deleted,
                 cfg.orphan_sweep_mode,
+                summary.orphan_unexamined,
                 f", sweep REFUSED on {', '.join(summary.orphan_refused_tables)}"
                 if summary.orphan_refused_tables
                 else "",

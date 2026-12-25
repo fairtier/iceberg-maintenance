@@ -117,10 +117,12 @@ else is JVM — so `orphans.py` does it, written as a set of refusals:
   reference to `s3://b/t/data/x#1.parquet` reached the reference set as
   `b/t/data/x`, so the live file looked unreferenced and an armed sweep deleted
   it. A reference now counts under its literal key *and* under PyIceberg's
-  reading of it; a listed key that PyIceberg would read as something else is
-  never judged (kept, and named in the outcome and a warning); and a table
-  whose location holds such a character is refused, because its listing would
-  start in another directory.
+  reading of it; a listed key that PyIceberg would read as something else
+  (`?`, `#`, tab, CR or LF in it) is never judged: it is kept, named in the
+  outcome and a warning, and counted in
+  `iceberg_maintenance_orphan_files_unexamined`; and a table whose location
+  holds one of those characters is refused, because its listing would start in
+  another directory.
 - **Off unless armed.** The default is `dry-run`: it measures and reports.
   `ORPHAN_SWEEP_MODE=delete` is a deliberate, per-deployment decision taken
   after a run's report has been read **and the live set has been checked
@@ -307,6 +309,7 @@ writes eight gauges to a file the box's existing node exporter already scrapes:
 | `iceberg_maintenance_orphan_files` | Files no retained snapshot can reach |
 | `iceberg_maintenance_orphan_bytes` | Object storage those files hold — reported whether or not the sweep is armed to delete them |
 | `iceberg_maintenance_orphan_files_deleted` | What the run actually removed (0 in `dry-run`, by design) |
+| `iceberg_maintenance_orphan_files_unexamined` | Unreferenced-looking files kept unjudged because their key holds `?`, `#`, tab, CR or LF. Never deleted; non-zero means look at the warning |
 | `iceberg_maintenance_orphan_sweep_armed` | 1 when `ORPHAN_SWEEP_MODE=delete` |
 | `iceberg_maintenance_orphan_sweep_refused` | Tables whose sweep refused to run |
 

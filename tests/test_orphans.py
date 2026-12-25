@@ -433,7 +433,14 @@ def test_the_truncated_reading_of_a_reference_is_kept_too(table, cfg):
 
 
 @pytest.mark.parametrize(
-    "location", ["s3://b/wh/ns/t#2", "s3://b/wh/ns/t?x", "s3://b/wh/ns/t\n2"]
+    "location",
+    [
+        "s3://b/wh/ns/t#2",
+        "s3://b/wh/ns/t?x",
+        "s3://b/wh/ns/t\n2",
+        "file:/w/wh/ns/t#2",
+        "s3:/b/wh/ns/t#2",
+    ],
 )
 def test_a_location_that_is_not_a_url_is_refused(location):
     """Its listing would start from `b/wh/ns/t`: another table's directory."""

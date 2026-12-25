@@ -94,6 +94,10 @@ _SLASHES = re.compile(r"/+")
 # A URI scheme (RFC 3986), which is what `normalize_literal` cuts off.
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 
+# What Python's URL parser does not keep as part of a path: it cuts at "?"
+# and "#" and strips tab, CR and LF. Every other character round-trips.
+_URL_SIGNIFICANT = "?#\t\r\n"
+
 
 class SweepRefused(Exception):
     """A guard said no. Carries the sentence an operator reads; deletes nothing."""
@@ -185,8 +189,7 @@ def normalize_literal(io, location: str) -> str:
 def spellings(io, location: str) -> set[str]:
     """Every key a reference may name: its literal key and PyIceberg's reading.
 
-    The two differ only for a location holding `?`, `#` or a control
-    character, and then which object an engine opens depends on the engine
+    The two differ only for a location holding `?`, `#`, a tab, CR or LF, and then which object an engine opens depends on the engine
     (Iceberg's Java S3FileIO cuts at `?` and `#` as PyIceberg does). A file is
     live if any engine can read it through the reference, so both count.
     """
@@ -263,10 +266,14 @@ def _guard_location(io, location: str) -> None:
     normalized = normalize(io, location)
     if not normalized:
         raise SweepRefused("table location is empty")
-    if normalized != normalize_literal(io, location):
+    if normalized != normalize_literal(io, location) or any(
+        c in location for c in _URL_SIGNIFICANT
+    ):
         # The listing would start from PyIceberg's reading of the location:
         # for `s3://b/wh/t#2` that is `b/wh/t`, another table's directory,
-        # every file of which this table's metadata does not reference.
+        # every file of which this table's metadata does not reference. The
+        # character test also covers spellings without "//" (`file:/w/t#2`),
+        # which normalize_literal leaves to the URL parser.
         raise SweepRefused(
             f"table location {location!r} holds a character PyIceberg reads "
             "as part of a URL ('?', '#', a tab or newline), so its listing "

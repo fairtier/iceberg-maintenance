@@ -89,6 +89,31 @@ def test_a_live_file_in_the_orphan_set_fails(swept, warehouse, cfg, monkeypatch)
     assert verify.run(warehouse, io, cfg(), [], False, 0) == 1
 
 
+def test_a_live_file_under_a_literal_key_in_the_orphan_set_fails(
+    swept, warehouse, cfg, monkeypatch
+):
+    """The live set holds a reference's literal key, not only PyIceberg's reading.
+
+    Read as a URL, `file:///.../part#1.parquet` is `.../part`, which no listed
+    file matches: the old verifier passed a table whose live file the sweep
+    would delete.
+    """
+    from test_orphans import _commit_literal
+
+    io = _io()
+    live = _commit_literal(swept, "part#1.parquet")
+    table = warehouse.load_table(swept.name())
+
+    def sweep_the_live_one(table, io, cfg, now=None):
+        fs, _, listed, unexamined = find_orphans(table, io, cfg, now=now)
+        return fs, [Orphan(live, 1024)], listed, unexamined
+
+    monkeypatch.setattr(verify, "find_orphans", sweep_the_live_one)
+
+    report, _ = verify.inspect_table(table, io, cfg())
+    assert not report.ok
+
+
 def test_a_refusal_is_not_a_pass(swept, warehouse, cfg, monkeypatch, capsys):
     """A table the sweep refuses reports zero orphans — that is not "clean"."""
 
