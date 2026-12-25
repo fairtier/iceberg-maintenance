@@ -3,22 +3,60 @@ version: 2
 # both halves, so the pin stays readable without going stale — and unlike a
 # `@vN` tag pin, a SHA pin makes every release visible, not just majors.
 # The default open-PR limit of 5 per ecosystem silently withholds the rest.
+#
+# Volume: per ecosystem, one weekly PR carries every minor and patch bump;
+# each major arrives as its own PR, because a major is the one that needs its
+# changelog read. The groups apply to version updates only: a security
+# update stays a PR of its own, without the cooldown, but only while
+# Dependabot security updates are switched on in the repository settings;
+# this file cannot turn them on. The cooldown waits a week after a release
+# (two for a major, in the ecosystems that take semver-major-days) before
+# proposing it, so a broken or compromised release has time to be yanked.
 updates:
-  - package-ecosystem: pip
+  # `uv`, not `pip`: the image installs with `uv sync --frozen`, which reads
+  # uv.lock and ignores pyproject.toml. A `pip` update edits only
+  # pyproject.toml, so it changed nothing that ships, and a security fix in a
+  # locked dependency never reached the image. The `uv` ecosystem updates
+  # uv.lock with it.
+  - package-ecosystem: uv
     directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      python-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+        # pyiceberg is an exact pin on purpose: compaction drives a
+        # PyIceberg-internal helper (see pyproject.toml). Its bump comes as a
+        # PR of its own, never inside the routine group.
+        exclude-patterns: ["pyiceberg"]
 
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    # This ecosystem takes only default-days, no per-semver cooldown.
+    cooldown:
+      default-days: 7
+    groups:
+      actions-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
 
   - package-ecosystem: docker
     directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
-
+    # This ecosystem takes only default-days, no per-semver cooldown.
+    cooldown:
+      default-days: 7
+    groups:
+      docker-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
