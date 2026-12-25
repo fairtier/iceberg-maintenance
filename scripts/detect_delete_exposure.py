@@ -138,6 +138,23 @@ def _exemptable(table, files: _Files) -> bool:
     )
 
 
+_DELETE_FILE_PATH_ID = 2147483546
+_DATA_FILE_SUFFIXES = (".parquet", ".avro", ".orc")
+
+
+def _single_referenced_path(delete_file) -> str | None:
+    """The guard's metadata shortcut, repeated: see maintenance._single_referenced_path."""
+    lower = (delete_file.lower_bounds or {}).get(_DELETE_FILE_PATH_ID)
+    upper = (delete_file.upper_bounds or {}).get(_DELETE_FILE_PATH_ID)
+    if not lower or lower != upper:
+        return None
+    try:
+        path = lower.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return path if path.endswith(_DATA_FILE_SUFFIXES) else None
+
+
 def _position_delete_targets(table, data_file) -> set[str] | None:
     """Data file paths a position-delete file refers to, normalized; None if not knowable.
 
@@ -145,14 +162,19 @@ def _position_delete_targets(table, data_file) -> set[str] | None:
     manifests (`s3a://` for `s3://`, doubled slashes) and readers resolve both to
     the same object. Every set compared with these must be normalized too.
     """
-    if (
-        data_file.content != DataFileContent.POSITION_DELETES
-        or data_file.file_format != FileFormat.PARQUET
-    ):
-        return None  # Equality deletes have no targets; puffin needs a blob read.
+    if data_file.content != DataFileContent.POSITION_DELETES:
+        return None  # Equality deletes have no targets.
+    single = _single_referenced_path(data_file)
+    if single is not None:
+        return {normalize(table.io, single)}
+    if data_file.file_format != FileFormat.PARQUET:
+        return None  # Puffin needs a blob read.
     with table.io.new_input(data_file.file_path).open() as stream:
         column = pq.read_table(stream, columns=["file_path"]).column("file_path")
-    return {normalize(table.io, str(path)) for path in column.unique().to_pylist()}
+    paths = column.unique().to_pylist()
+    if any(path is None for path in paths):
+        return None  # Spec-invalid: nobody can say what it names.
+    return {normalize(table.io, path) for path in paths}
 
 
 def _normalized(table, paths) -> set[str]:

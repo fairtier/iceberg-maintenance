@@ -271,6 +271,8 @@ def _aimed_at_live_data(table, live_deletes, live_paths) -> bool:
     for delete_file in live_deletes:
         if delete_file.content != DataFileContent.POSITION_DELETES:
             return True
+        # Bounds skip nulls, so a null `file_path` (spec-invalid) is only seen
+        # by the read below, which blocks on it.
         single = _single_referenced_path(delete_file)
         if single is not None:
             if orphans.normalize(table.io, single) in live:
@@ -307,7 +309,8 @@ def delete_files_reason(table, snapshot) -> str | None:
       table full of deletes plans with none.
 
     Any manifest not plainly DATA counts, as does a delete-typed entry inside a
-    DATA manifest, and removed entries count too.
+    DATA manifest, and removed entries are detected too (they then apply to
+    nothing, so they never block on their own).
 
     The one exemption is deletes that can no longer apply to anything: position
     deletes none of which names a data file the snapshot still has. A position
@@ -331,8 +334,12 @@ def delete_files_reason(table, snapshot) -> str | None:
     manifest forward, and PyIceberg 0.12.0 has no way to drop a delete file (its
     snapshot producers write DATA manifests only). Dropping them would mean
     writing a DELETES manifest and a snapshot by hand, inside the one commit
-    this job makes to customer data, to save a few KiB of metadata. They are
-    checked again each night and stay exempt while no live file has their paths.
+    this job makes to customer data. The cost of keeping them is not storage
+    but growth: every DuckDB DELETE followed by a copy-on-write rewrite adds
+    delete files that nothing removes, every reader plans over them, and this
+    check reads the ones without equal bounds each night. They stay exempt
+    while no live file has their paths. Removing them needs an engine that can
+    rewrite position deletes, or a PyIceberg that can.
 
     A manifest PyIceberg cannot parse at all is a reason too: nobody can say what
     its deletes apply to, and it will be just as unreadable tomorrow.

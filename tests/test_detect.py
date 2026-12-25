@@ -51,10 +51,10 @@ def _first(tbl) -> str:
     return next(iter(tbl.scan().plan_files())).file.file_path
 
 
-def _delete_from_one_then_rewrite_it(tbl):
+def _delete_from_one_then_rewrite_it(tbl, bounds=False):
     """The merge's footprint: the file a delete named rewritten, the rest older."""
     first = _first(tbl)
-    commit_delete_file(tbl, aimed_at=lambda path: path == first)
+    commit_delete_file(tbl, aimed_at=lambda path: path == first, bounds=bounds)
     rewrite_files(tbl, [first])
 
 
@@ -485,6 +485,17 @@ def test_main_reports_and_exits_on_the_verdict(
         pytest.param(
             lambda t: (commit_delete_file(t), rewrite_files(t, [_first(t)])),
             id="partly-rewritten",
+        ),
+        pytest.param(
+            lambda t: _delete_from_one_then_rewrite_it(t, bounds=True),
+            id="rewritten-bounds",
+        ),
+        pytest.param(
+            lambda t: (
+                commit_delete_file(t, bounds=True, file_format=FileFormat.AVRO),
+                replace_rows(t, [1, 2]),
+            ),
+            id="avro-bounds-dead",
         ),
     ],
 )

@@ -169,8 +169,11 @@ armed run.
   its `file_path` bounds when they are equal (DuckDB 2.0 writes one delete file
   per data file, with both bounds set to its path), and from the file
   otherwise. Those delete files stay in the table's metadata: PyIceberg has no
-  way to remove one, and they cost a few KiB. A table with a position delete
-  that still names a live file stays skipped until that file is rewritten. A manifest that cannot be read fails the table (`failed`, non-zero
+  way to remove one. Nothing cleans them up, so they accumulate with every
+  DuckDB `DELETE` that a rewrite later outlives, and readers plan over all of
+  them. A table with a position delete that still names a live file stays
+  skipped until another writer (a copy-on-write merge) rewrites that file;
+  this job never does. A manifest that cannot be read fails the table (`failed`, non-zero
   exit, no heartbeat) with nothing written.
 
   `scripts/detect_delete_exposure.py` is the read-only check for what older
