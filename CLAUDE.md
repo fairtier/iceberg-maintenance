@@ -143,9 +143,18 @@ Rules that keep it honest:
   content, never from the summary's `total-delete-files` or PyIceberg's
   `task.delete_files`, both of which miss real deletes;
   `test_unmatched_delete_files_are_skipped`. Only dead deletes are exempt: v2,
-  no equality deletes, every data file's sequence number above every delete's,
-  all of them resolved, and no live position delete naming a live data file,
-  because DuckDB applies those by path. A read error stays `failed`, never a
+  no equality deletes, every data entry decoded, and no live position delete
+  naming a live data file, whatever the sequence numbers. A position delete
+  applies by path (DuckDB applies it by path alone), so one aimed at no live
+  path removes nothing: that is what a truncate, a replace, or a copy-on-write
+  rewrite of the files it named (the dlt merge) leaves behind
+  (`test_deletes_a_rewrite_left_behind_do_not_block_and_rows_survive`). Its
+  targets come from equal `file_path` bounds that end in a data file's name
+  (DuckDB 2.0 writes them so; a truncated bound doesn't), else from the file.
+  The dead delete files stay in the table (PyIceberg cannot drop one). Never
+  bring the sequence clause back: it blocked every merged table forever. And
+  `scripts/detect_delete_exposure.py` repeats the rule; `tests/test_detect.py`
+  holds the two to the same answers. A read error stays `failed`, never a
   skip; a manifest that reads but that PyIceberg cannot parse,
   `UndecodableManifest`, is a skip here and a refusal in the sweep) and tables whose manifest entries
   PyIceberg mis-decodes (DuckDB's Iceberg writer — `status` holds the snapshot id, `sequence_number`

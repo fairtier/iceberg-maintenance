@@ -203,8 +203,8 @@ def stream_batches(scan, tasks):
 
     Passing `deletes_per_file={}` is correct, not a shortcut: `compact_table`
     rewrites a table only if `delete_files_reason` found no delete files, or only
-    ones that cannot remove a row of any data file read here (older than every
-    data file, and none of them aimed at a live path), so there are none to apply.
+    position deletes none of which names a data file read here, so there are
+    none to apply.
     """
     arrow_scan = ArrowScan(
         scan.table_metadata,
@@ -226,24 +226,63 @@ def stream_batches(scan, tasks):
     yield from reader
 
 
-def _aimed_at_live_data(table, live_deletes, live_paths) -> bool:
-    """Whether a position delete could name a live data file, read from the files.
+# The `file_path` column of a position-delete file, a reserved field id.
+_DELETE_FILE_PATH_ID = 2147483546
+_DATA_FILE_SUFFIXES = (".parquet", ".avro", ".orc")
 
-    True for anything that isn't parquet position deletes, which this cannot read.
-    Streamed by batch, so a large delete file costs no more than one batch.
+
+def _single_referenced_path(delete_file) -> str | None:
+    """The one data file a position-delete file names, read from its metadata.
+
+    A writer that names one data file per delete file, as DuckDB 2.0 does, sets
+    its `file_path` lower and upper bounds both to that file's path. Java's
+    `ContentFileUtil.referencedDataFile` and PyIceberg's own scan planning
+    (`delete_file_index._referenced_data_file_path`) read equal bounds exactly
+    so. DuckDB applies deletes from the file's contents, though, so the bounds
+    are trusted only when they cannot be a truncation: a bound cut short (the
+    spec's default metrics mode keeps 16 characters) does not end in a data
+    file's name. Anything else says nothing, and the file is read.
+
+    `referenced_data_file` (field 143) would say the same directly, but
+    PyIceberg 0.12.0 does not decode it from a v2 manifest, and only v2 tables
+    are exempt at all.
+    """
+    lower = (delete_file.lower_bounds or {}).get(_DELETE_FILE_PATH_ID)
+    upper = (delete_file.upper_bounds or {}).get(_DELETE_FILE_PATH_ID)
+    if not lower or lower != upper:
+        return None
+    try:
+        path = lower.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return path if path.endswith(_DATA_FILE_SUFFIXES) else None
+
+
+def _aimed_at_live_data(table, live_deletes, live_paths) -> bool:
+    """Whether a live delete could name a live data file. Unknown is yes.
+
+    True for anything that isn't a position delete. A position delete names its
+    data files by path, so its targets come from its metadata when that pins
+    them to one file (`_single_referenced_path`), and otherwise from its
+    `file_path` column, which only parquet lets us read here. Streamed by batch,
+    so a large delete file costs no more than one batch.
     """
     live = {orphans.normalize(table.io, path) for path in live_paths}
     for delete_file in live_deletes:
-        if (
-            delete_file.content != DataFileContent.POSITION_DELETES
-            or delete_file.file_format != FileFormat.PARQUET
-        ):
+        if delete_file.content != DataFileContent.POSITION_DELETES:
+            return True
+        single = _single_referenced_path(delete_file)
+        if single is not None:
+            if orphans.normalize(table.io, single) in live:
+                return True
+            continue
+        if delete_file.file_format != FileFormat.PARQUET:
             return True
         with table.io.new_input(delete_file.file_path).open() as stream:
             parquet = pq.ParquetFile(stream)
             for batch in parquet.iter_batches(columns=["file_path"]):
                 for path in batch.column(0).unique().to_pylist():
-                    if orphans.normalize(table.io, path) in live:
+                    if path is None or orphans.normalize(table.io, path) in live:
                         return True
     return False
 
@@ -270,20 +309,30 @@ def delete_files_reason(table, snapshot) -> str | None:
     Any manifest not plainly DATA counts, as does a delete-typed entry inside a
     DATA manifest, and removed entries count too.
 
-    The one exemption is deletes that can no longer apply to anything, which is
-    what a truncate or a replace leaves behind, since their manifests are carried
-    forward. The spec applies position deletes and deletion vectors to data files
-    with a data sequence number <= the delete's, and equality deletes to those
-    strictly less, so a data file newer than every delete is out of reach of all
-    of them, for readers that follow the spec. DuckDB doesn't here: it applies a
-    position delete by path whatever the sequence numbers, so re-adding a file
-    (`add_files`) brings its old deletes back into force for DuckDB alone. So
-    exempt only if all of this holds: a format v2 table (the swap cannot commit
-    v3, so rewriting one just fails after the work), no equality deletes
-    (PyIceberg's plan raises on them), every sequence number resolved, and every
-    live delete a parquet position delete aimed at no live data path. Anything
-    else is a skip. The delete files are read only for a table that passed the
-    rest, which would otherwise be exempt.
+    The one exemption is deletes that can no longer apply to anything: position
+    deletes none of which names a data file the snapshot still has. A position
+    delete applies to the data file at the path it names and to no other, for
+    the spec (which narrows it further by sequence number) and for DuckDB (which
+    applies it by path alone, so a file re-added at an old path brings its old
+    deletes back). So a delete aimed at no live path removes no row, whatever
+    the sequence numbers. That covers what a truncate or a replace carries
+    forward, and the deletes a copy-on-write rewrite leaves behind when it
+    replaces the files they named but not the rest of the table. Exempt only if
+    all of this holds: a format v2 table (the swap cannot commit v3, so
+    rewriting one just fails after the work), no equality deletes (they match
+    by value, not path, and PyIceberg's plan raises on them), every data entry
+    decoded (an entry whose status PyIceberg cannot read may be live), and every
+    live delete a position delete aimed at no live data path, judged from its
+    metadata where that pins it to one file and from its contents otherwise.
+    Anything else is a skip. The delete files are read only for a table that
+    passed the rest. A removed delete entry applies to nothing and is not read.
+
+    The exempt delete files stay in the table: the swap carries every non-DATA
+    manifest forward, and PyIceberg 0.12.0 has no way to drop a delete file (its
+    snapshot producers write DATA manifests only). Dropping them would mean
+    writing a DELETES manifest and a snapshot by hand, inside the one commit
+    this job makes to customer data, to save a few KiB of metadata. They are
+    checked again each night and stay exempt while no live file has their paths.
 
     A manifest PyIceberg cannot parse at all is a reason too: nobody can say what
     its deletes apply to, and it will be just as unreadable tomorrow.
@@ -292,8 +341,6 @@ def delete_files_reason(table, snapshot) -> str | None:
     the run exits non-zero, and nothing has been written.
     """
     reason = None
-    delete_sequences: list[int | None] = []
-    data_sequences: list[int | None] = []
     live_deletes = []
     live_paths = set()
     exemptable = table.metadata.format_version == 2
@@ -302,7 +349,6 @@ def delete_files_reason(table, snapshot) -> str | None:
         is_delete_manifest = manifest.content != ManifestContent.DATA
         if is_delete_manifest:
             reason = reason or f"manifest {name}"
-            delete_sequences.append(manifest.sequence_number)
         try:
             entries = orphans.manifest_entries(manifest, table.io)
         except orphans.UndecodableManifest as exc:
@@ -311,31 +357,20 @@ def delete_files_reason(table, snapshot) -> str | None:
             content = entry.data_file.content
             if is_delete_manifest or content != DataFileContent.DATA:
                 reason = reason or f"entry in {name}"
-                delete_sequences.append(entry.sequence_number)
                 exemptable = exemptable and content != DataFileContent.EQUALITY_DELETES
                 if entry.status != ManifestEntryStatus.DELETED:
                     live_deletes.append(entry.data_file)
             elif not isinstance(entry.status, ManifestEntryStatus):
-                data_sequences.append(None)
+                exemptable = False
             elif entry.status != ManifestEntryStatus.DELETED:
-                data_sequences.append(entry.sequence_number)
                 live_paths.add(entry.data_file.file_path)
     if reason is None:
         return None
-    sequences = [*delete_sequences, *data_sequences]
-    if (
-        exemptable
-        and all(sequence is not None for sequence in sequences)
-        and (
-            not data_sequences
-            or min(s for s in data_sequences if s is not None)
-            > max(s for s in delete_sequences if s is not None)
-        )
-        and not _aimed_at_live_data(table, live_deletes, live_paths)
-    ):
+    if exemptable and not _aimed_at_live_data(table, live_deletes, live_paths):
         log.info(
-            "%s: delete files are older than every data file and aim at none",
+            "%s: %d delete file(s) aim at no live data file, so cannot apply",
             ".".join(table.name()),
+            len(live_deletes),
         )
         return None
     return f"has delete files (merge-on-read writes, {reason})"

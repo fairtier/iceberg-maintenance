@@ -10,10 +10,17 @@ import sys
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pyarrow
 import pytest
-from conftest import EVOLVED_ROWS_PER_FILE, FILES, commit_delete_file, replace_rows
+from conftest import (
+    EVOLVED_ROWS_PER_FILE,
+    FILES,
+    commit_delete_file,
+    replace_rows,
+    rewrite_files,
+)
 from pyiceberg.expressions import AlwaysTrue
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import (
@@ -37,6 +44,18 @@ detect = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(detect)
 
 ALL_ROWS = FILES * EVOLVED_ROWS_PER_FILE
+
+
+def _first(tbl) -> str:
+    """The path of the table's first live data file, in plan order."""
+    return next(iter(tbl.scan().plan_files())).file.file_path
+
+
+def _delete_from_one_then_rewrite_it(tbl):
+    """The merge's footprint: the file a delete named rewritten, the rest older."""
+    first = _first(tbl)
+    commit_delete_file(tbl, aimed_at=lambda path: path == first)
+    rewrite_files(tbl, [first])
 
 
 def _logged_as_lakekeeper_does(tbl):
@@ -317,7 +336,9 @@ def test_removed_delete_entries_are_counted_and_shown(evolved):
     assert report["verdict"] == "dead", report
     assert report["delete_files"] == 0
     assert report["removed_delete_entries"] == 1
-    assert report["blocks_compaction"] is True
+    # A removed delete applies to nothing, so it blocks nothing.
+    assert report["blocks_compaction"] is False
+    assert delete_files_reason(evolved, evolved.current_snapshot()) is None
 
 
 def test_a_re_added_file_named_by_an_old_delete_is_not_dead(evolved):
@@ -347,26 +368,29 @@ def _sequences(monkeypatch, sequence_of):
     monkeypatch.setattr(ManifestFile, "fetch_manifest_entry", patched)
 
 
-def test_a_data_file_at_the_same_sequence_is_not_dead(evolved, monkeypatch):
+def test_a_data_file_at_the_same_sequence_is_dead_by_path(evolved, monkeypatch):
+    """The rule since 0.13.0: a position delete aimed at no live path is dead."""
     commit_delete_file(evolved)
     replace_rows(evolved, [1, 2, 3])
     _sequences(monkeypatch, lambda entry: 99)
 
-    assert detect.inspect(evolved)["blocks_compaction"] is True
-    assert delete_files_reason(evolved, evolved.current_snapshot())
+    assert detect.inspect(evolved)["blocks_compaction"] is False
+    assert delete_files_reason(evolved, evolved.current_snapshot()) is None
 
 
-def test_an_unresolved_sequence_number_is_not_dead(evolved, monkeypatch):
+def test_an_undecodable_data_entry_is_not_dead(evolved, monkeypatch):
     commit_delete_file(evolved)
     replace_rows(evolved, [1, 2, 3])
-    _sequences(
-        monkeypatch,
-        lambda entry: (
-            None
-            if entry.data_file.content == DataFileContent.DATA
-            else entry.sequence_number
-        ),
-    )
+    original = ManifestFile.fetch_manifest_entry
+
+    def garbled(self, io, discard_deleted=True):
+        entries = original(self, io, discard_deleted)
+        for entry in entries:
+            if entry.data_file.content == DataFileContent.DATA:
+                cast(Any, entry).status = 7351982743
+        return entries
+
+    monkeypatch.setattr(ManifestFile, "fetch_manifest_entry", garbled)
 
     assert detect.inspect(evolved)["blocks_compaction"] is True
     assert delete_files_reason(evolved, evolved.current_snapshot())
@@ -379,8 +403,8 @@ def test_dead_deletes_on_a_v3_table_are_not_dead(evolved):
 
     files = detect._read(evolved, evolved.current_snapshot())
 
-    assert detect._older_than_every_data_file(evolved, files) is True
-    assert detect._older_than_every_data_file(v3, files) is False
+    assert detect._exemptable(evolved, files) is True
+    assert detect._exemptable(v3, files) is False
 
 
 @pytest.mark.parametrize(
@@ -454,6 +478,13 @@ def test_main_reports_and_exits_on_the_verdict(
                 t.refresh(),
             ),
             id="older-data-file",
+        ),
+        pytest.param(
+            _delete_from_one_then_rewrite_it, id="rewritten-under-older-files"
+        ),
+        pytest.param(
+            lambda t: (commit_delete_file(t), rewrite_files(t, [_first(t)])),
+            id="partly-rewritten",
         ),
     ],
 )

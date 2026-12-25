@@ -160,10 +160,17 @@ armed run.
   `total-delete-files` is absent on tables DuckDB 1.5.3/1.5.4 wrote, and
   PyIceberg's scan does not match DuckDB 1.5.x deletes to data files on a
   partition-evolved table. Trusting either let a rewrite bring deleted rows
-  back. The exception is delete files no data file can be affected by, which a
-  truncate or replace carries forward: a v2 table with no equality deletes,
-  whose every data file has a higher sequence number than every delete, and
-  whose live position deletes name no live data file, still compacts. A manifest that cannot be read fails the table (`failed`, non-zero
+  back. The exception is delete files no data file can be affected by: a v2
+  table with no equality deletes whose live position deletes name no live data
+  file still compacts, whatever the sequence numbers, because a position delete
+  applies only to the file at the path it names. That is what a truncate or
+  replace carries forward, and what a copy-on-write rewrite of the files a
+  DuckDB `DELETE` named leaves behind. Which files a delete names is read from
+  its `file_path` bounds when they are equal (DuckDB 2.0 writes one delete file
+  per data file, with both bounds set to its path), and from the file
+  otherwise. Those delete files stay in the table's metadata: PyIceberg has no
+  way to remove one, and they cost a few KiB. A table with a position delete
+  that still names a live file stays skipped until that file is rewritten. A manifest that cannot be read fails the table (`failed`, non-zero
   exit, no heartbeat) with nothing written.
 
   `scripts/detect_delete_exposure.py` is the read-only check for what older
