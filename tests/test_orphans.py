@@ -65,7 +65,7 @@ def _rows(tbl) -> dict:
 
 def test_a_live_table_has_no_orphans(table, cfg):
     """Every file under an untouched table's location is reachable."""
-    _, found, listed = find_orphans(table, _io(), cfg(), now=LATER)
+    _, found, listed, _ = find_orphans(table, _io(), cfg(), now=LATER)
 
     assert found == []
     assert listed > FILES  # data files + manifests + manifest lists + metadata
@@ -139,7 +139,7 @@ def test_a_retained_snapshots_files_survive_a_compaction(table, cfg):
     assert compact_table(table, table.io, cfg()).kind == "compacted"
     table.refresh()
 
-    _, found, _ = find_orphans(table, _io(), cfg(), now=LATER)
+    _, found, _, _ = find_orphans(table, _io(), cfg(), now=LATER)
 
     io = _io()
     orphaned = {orphan.path for orphan in found}
@@ -350,3 +350,110 @@ def test_the_loop_reports_orphans_in_the_run_summary(table, cfg, warehouse, span
     assert summary.errors == 0
     assert summary.orphan_files == 0  # the stray is seconds old — age floor
     assert "iceberg.sweep_orphans" in spans()
+
+
+# --- Keys that are not URLs ---------------------------------------------------
+#
+# PyIceberg reads a location as a URL: `file:///w/t/data/x#1.parquet` parses to
+# the path `/w/t/data/x`. Before, the reference set held that reading and the
+# listing held the literal key, so the live file looked unreferenced and an
+# armed sweep deleted it. The fixtures spell the reference with a scheme, which
+# is what sends it through the URL parser (a bare local path is not parsed).
+
+
+def _commit_literal(table, name: str) -> str:
+    """Commit a data file whose key holds `name` literally; return its key.
+
+    Its statistics are read from the file under its plain path, which PyIceberg
+    does not parse as a URL, and the reference committed is the `file://` URL
+    of the same key: what a writer that stores keys verbatim produces.
+    """
+    import pyarrow
+    from pyiceberg.io.pyarrow import parquet_file_to_data_file
+
+    path = os.path.join(table.location(), "data", name)
+    pq.write_table(
+        pyarrow.table(
+            {"id": pyarrow.array([10_000], pyarrow.int64()), "payload": ["literal"]},
+            schema=table.schema().as_arrow(),
+        ),
+        path,
+    )
+    data_file = parquet_file_to_data_file(_io(), table.metadata, path)
+    # `file_path` has no setter; position 1 is the field it reads.
+    data_file[1] = "file://" + path
+    assert data_file.file_path == "file://" + path
+    with table.transaction() as tx, tx.update_snapshot().fast_append() as append:
+        append.append_data_file(data_file)
+    return path
+
+
+@pytest.mark.parametrize("name", ["part#1.parquet", "part?x=1.parquet"])
+def test_a_live_file_whose_key_is_not_a_url_survives_an_armed_sweep(table, cfg, name):
+    live = _commit_literal(table, name)
+    stray = _stray(table)
+
+    result = sweep_table(table, _io(), cfg(orphan_sweep_mode="delete"), now=LATER)
+
+    assert os.path.exists(live), result.outcome
+    assert result.outcome.kind == "swept", result.outcome
+    assert result.deleted == 1  # the plain stray: the sweep was armed
+    assert result.unexamined == 0  # referenced literally, so not in doubt
+    assert not os.path.exists(stray)
+
+
+@pytest.mark.parametrize(
+    "name", ["stray#2.parquet", "stray?v=2.parquet", "a\tb.parquet"]
+)
+def test_an_unreferenced_key_that_is_not_a_url_is_kept_and_reported(
+    table, cfg, name, caplog
+):
+    """It can be compared with no reference exactly, so it is not judged."""
+    kept = _stray(table, name)
+    stray = _stray(table)
+
+    result = sweep_table(table, _io(), cfg(orphan_sweep_mode="delete"), now=LATER)
+
+    assert os.path.exists(kept)
+    assert not os.path.exists(stray)
+    assert result.deleted == 1
+    assert result.unexamined == 1
+    assert "cannot be compared exactly" in result.outcome.message
+    assert name.split("\t")[0] in caplog.text
+
+
+def test_the_truncated_reading_of_a_reference_is_kept_too(table, cfg):
+    """`x#1` may name `x` to an engine that cuts at `#`, as Java's S3FileIO does."""
+    _commit_literal(table, "part#1.parquet")
+    truncated = _stray(table, "part")
+
+    result = sweep_table(table, _io(), cfg(orphan_sweep_mode="delete"), now=LATER)
+
+    assert os.path.exists(truncated), result.outcome
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "s3://b/wh/ns/t#2",
+        "s3://b/wh/ns/t?x",
+        "s3://b/wh/ns/t\n2",
+        "file:/w/wh/ns/t#2",
+        "s3:/b/wh/ns/t#2",
+    ],
+)
+def test_a_location_that_is_not_a_url_is_refused(location):
+    """Its listing would start from `b/wh/ns/t`: another table's directory."""
+    with pytest.raises(SweepRefused, match="part of a URL"):
+        orphans._guard_location(_io(), location)
+
+
+def test_spellings_and_round_trips():
+    io = _io()
+    assert orphans.spellings(io, "s3://b/t/x#1.parquet") == {"b/t/x", "b/t/x#1.parquet"}
+    assert orphans.spellings(io, "s3a://b/t//x.parquet") == {"b/t/x.parquet"}
+    assert orphans.spellings(io, "/w/t/x#1.parquet") == {"w/t/x#1.parquet"}
+    assert orphans.round_trips(io, "s3", "b/t/x.parquet")
+    assert orphans.round_trips(io, "s3", "b/t/ts=2024-01-01%3A00/x.parquet")
+    for key in ("b/t/x#1.parquet", "b/t/x?1.parquet", "b/t/x\t1.parquet"):
+        assert not orphans.round_trips(io, "s3", key), key
