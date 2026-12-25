@@ -13,6 +13,7 @@ import datetime as dt
 import os
 from functools import partial
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pyarrow
 import pyarrow.parquet as pq
@@ -25,6 +26,7 @@ from conftest import (
     commit_delete_file,
     garble_partition_names,
     replace_rows,
+    rewrite_files,
 )
 from pyiceberg.exceptions import (
     CommitFailedException,
@@ -47,6 +49,7 @@ from pyiceberg.transforms import (
     TruncateTransform,
     YearTransform,
 )
+from pyiceberg.typedef import Record
 
 from iceberg_maintenance import maintenance
 from iceberg_maintenance.maintenance import (
@@ -577,10 +580,16 @@ def test_delete_files_are_reported_even_when_not_a_candidate(evolved, cfg):
     assert outcome.kind == "unsupported", outcome
 
 
-def test_a_delete_manifest_counts_even_if_every_entry_was_removed(evolved, cfg):
+def test_a_delete_manifest_whose_every_entry_was_removed_does_not_block(evolved, cfg):
+    """A removed delete applies to nothing, whatever it names: it is not read."""
     commit_delete_file(evolved, removed=True)
+    before = _rows(evolved)
 
-    _assert_left_untouched(evolved, cfg)
+    outcome = compact_table(evolved, evolved.io, cfg())
+
+    assert outcome.kind == "compacted", outcome
+    evolved.refresh()
+    assert _rows(evolved) == before
 
 
 def test_a_data_typed_entry_in_a_delete_manifest_counts(evolved, cfg):
@@ -597,11 +606,11 @@ def test_a_delete_entry_in_a_data_manifest_counts(evolved, cfg):
     _assert_left_untouched(evolved, cfg)
 
 
-def test_a_removed_delete_entry_in_a_data_manifest_counts(evolved, cfg):
-    """Only reading removed entries too can see this one."""
+def test_a_removed_delete_entry_in_a_data_manifest_is_seen_and_does_not_block(evolved):
+    """Only reading removed entries too can see this one; removed, it applies to nothing."""
     commit_delete_file(evolved, manifest_content=ManifestContent.DATA, removed=True)
 
-    _assert_left_untouched(evolved, cfg)
+    assert delete_files_reason(evolved, evolved.current_snapshot()) is None
 
 
 def test_dead_deletes_do_not_block_compaction_and_rows_survive_it(evolved, cfg):
@@ -648,8 +657,14 @@ def _with_sequence(monkeypatch, sequence_of):
     monkeypatch.setattr(ManifestFile, "fetch_manifest_entry", patched)
 
 
-def test_a_data_file_at_the_same_sequence_as_a_delete_blocks(evolved, cfg, monkeypatch):
-    """Position deletes apply at <=. DuckDB's UPDATE writes both in one commit."""
+def test_dead_deletes_do_not_block_whatever_the_sequence_numbers(
+    evolved, cfg, monkeypatch
+):
+    """A position delete applies by path; at a path no live file has, to nothing.
+
+    Here every data file sits at the same sequence number as the delete, which
+    the spec would let it reach, but none of them is a file it names.
+    """
     commit_delete_file(evolved)
     replace_rows(evolved, [1, 2, 3])
     newest_data = max(
@@ -660,11 +675,14 @@ def test_a_data_file_at_the_same_sequence_as_a_delete_blocks(evolved, cfg, monke
     )
     _with_sequence(monkeypatch, lambda entry: newest_data)
 
-    _assert_left_untouched(evolved, cfg)
+    assert delete_files_reason(evolved, evolved.current_snapshot()) is None
 
 
 @pytest.mark.parametrize("unresolved", ["data", "delete"])
-def test_an_unresolved_sequence_number_blocks(evolved, cfg, monkeypatch, unresolved):
+def test_an_unresolved_sequence_number_does_not_decide(
+    evolved, monkeypatch, unresolved
+):
+    """Sequence numbers play no part in the exemption, resolved or not."""
     commit_delete_file(evolved)
     replace_rows(evolved, [1, 2, 3])
     data = unresolved == "data"
@@ -676,6 +694,24 @@ def test_an_unresolved_sequence_number_blocks(evolved, cfg, monkeypatch, unresol
             else entry.sequence_number
         ),
     )
+
+    assert delete_files_reason(evolved, evolved.current_snapshot()) is None
+
+
+def test_a_data_entry_pyiceberg_cannot_decode_blocks(evolved, monkeypatch):
+    """Its status may say live, so its path may be one a dead-looking delete names."""
+    commit_delete_file(evolved)
+    replace_rows(evolved, [1, 2, 3])
+    original = ManifestFile.fetch_manifest_entry
+
+    def garbled(self, io, discard_deleted=True):
+        entries = original(self, io, discard_deleted)
+        for entry in entries:
+            if entry.data_file.content == DataFileContent.DATA:
+                cast(Any, entry).status = 7351982743  # DuckDB's shape: a snapshot id
+        return entries
+
+    monkeypatch.setattr(ManifestFile, "fetch_manifest_entry", garbled)
 
     assert delete_files_reason(evolved, evolved.current_snapshot())
 
@@ -758,6 +794,162 @@ def test_an_emptied_table_with_dead_deletes_has_no_delete_reason(evolved):
     evolved.refresh()
 
     assert delete_files_reason(evolved, evolved.current_snapshot()) is None
+
+
+DELETED_PER_FILE = 7
+
+
+def _duckdb_deletes(tbl, paths, *, bounds=True):
+    """DuckDB 2.0.1's DELETE: one position-delete file per data file it touches,
+    its `file_path` bounds both equal to that file's path."""
+    for path in paths:
+        commit_delete_file(
+            tbl,
+            DELETED_PER_FILE,
+            partition=Record(),
+            aimed_at=lambda candidate, path=path: candidate == path,
+            bounds=bounds,
+        )
+
+
+def _checksum(tbl) -> tuple[int, int]:
+    """Row count and an order-independent sum of per-row hashes, deletes applied."""
+    rows = tbl.scan().to_arrow()
+    pairs = zip(
+        rows.column("id").to_pylist(), rows.column("payload").to_pylist(), strict=True
+    )
+    return rows.num_rows, sum(hash(pair) for pair in pairs)
+
+
+def _expected_after_deletes(paths, deleted_from) -> tuple[int, int]:
+    """What the table holds once the first rows of `deleted_from` are deleted.
+
+    Read from the raw parquet, positions dropped by hand, so it is no Iceberg
+    reader's opinion of the deletes.
+    """
+    pairs = []
+    for path in paths:
+        rows = pq.read_table(path).to_pydict()
+        skip = DELETED_PER_FILE if path in deleted_from else 0
+        pairs += list(zip(rows["id"], rows["payload"], strict=True))[skip:]
+    return len(pairs), sum(hash(pair) for pair in pairs)
+
+
+@pytest.mark.parametrize(
+    "bounds", [pytest.param(True, id="from-bounds"), pytest.param(False, id="read")]
+)
+def test_deletes_a_rewrite_left_behind_do_not_block_and_rows_survive(
+    table, cfg, bounds
+):
+    """The spike's case: DuckDB DELETE, the files it named rewritten, then compaction.
+
+    The merge rewrites the files DuckDB deleted from with the deletes applied and
+    leaves the delete files in the metadata, aimed at paths that are now gone.
+    The files it did not touch are older than those deletes, which is what kept
+    the old, sequence-number exemption from ever passing again.
+    """
+    paths = _data_files(table)
+    touched = [paths[f] for f in (1, 4, 7)]
+    _duckdb_deletes(table, touched, bounds=bounds)
+    expected = _expected_after_deletes(paths, touched)
+    assert _checksum(table) == expected
+    assert delete_files_reason(table, table.current_snapshot())
+
+    rewrite_files(table, touched)
+    assert _checksum(table) == expected
+    untouched = set(_data_files(table)) & set(paths)
+    assert len(untouched) == FILES - len(touched)
+
+    outcome = compact_table(table, table.io, cfg())
+
+    assert outcome.kind == "compacted", outcome
+    table.refresh()
+    assert _checksum(table) == expected
+    assert not set(_data_files(table)) & set(paths)
+    # Left in place, still naming nothing: the next night is exempt again.
+    assert delete_files_reason(table, table.current_snapshot()) is None
+
+
+def test_bounds_decide_without_reading_the_delete_file(table, cfg):
+    """DuckDB's equal bounds pin a delete file to one path; its contents are not read.
+
+    The delete files are removed from storage after the rewrite, so a read
+    would fail the table: compacting shows that none happened.
+    """
+    paths = _data_files(table)
+    _duckdb_deletes(table, paths[:2])
+    deletes = [
+        entry.data_file.file_path
+        for manifest in table.current_snapshot().manifests(table.io)
+        if manifest.content == ManifestContent.DELETES
+        for entry in manifest.fetch_manifest_entry(table.io)
+    ]
+    rewrite_files(table, paths[:2])
+    for path in deletes:
+        table.io.delete(path)
+
+    outcome = compact_table(table, table.io, cfg())
+
+    assert outcome.kind == "compacted", outcome
+
+
+def test_equal_bounds_that_may_be_truncated_are_not_trusted(table, monkeypatch):
+    """A 16-character bound is a prefix of many paths; the file is read instead."""
+    paths = _data_files(table)
+    commit_delete_file(
+        table,
+        3,
+        partition=Record(),
+        aimed_at=lambda path: path == paths[0],
+        path_bound=paths[0][:16].encode(),
+    )
+    rewrite_files(table, paths[:1])
+    read = []
+    real = maintenance.pq.ParquetFile
+
+    def recording(source, *args, **kwargs):
+        read.append(source)
+        return real(source, *args, **kwargs)
+
+    monkeypatch.setattr(maintenance.pq, "ParquetFile", recording)
+
+    assert delete_files_reason(table, table.current_snapshot()) is None
+    assert read, "a bound that may be truncated decided without reading the file"
+
+
+def test_bounds_on_a_live_path_block(table, cfg):
+    paths = _data_files(table)
+    _duckdb_deletes(table, paths[:2])
+    rewrite_files(table, paths[:1])
+
+    _assert_left_untouched(table, cfg)
+
+
+def test_a_delete_file_naming_one_rewritten_and_one_live_file_blocks(table, cfg):
+    """Unequal bounds say nothing, so the file is read: one live target is enough."""
+    paths = _data_files(table)
+    commit_delete_file(
+        table,
+        3,
+        partition=Record(),
+        aimed_at=lambda path: path in paths[:2],
+        bounds=True,
+    )
+    rewrite_files(table, paths[:1])
+
+    _assert_left_untouched(table, cfg)
+
+
+def test_a_later_delete_on_a_compacted_table_blocks_again(table, cfg):
+    paths = _data_files(table)
+    _duckdb_deletes(table, paths[:1])
+    rewrite_files(table, paths[:1])
+    assert compact_table(table, table.io, cfg()).kind == "compacted"
+    table.refresh()
+
+    _duckdb_deletes(table, _data_files(table))
+
+    assert delete_files_reason(table, table.current_snapshot())
 
 
 def test_unreadable_manifests_fail_and_write_nothing(table, cfg, monkeypatch):

@@ -29,8 +29,8 @@ depends on the snapshot that removed those files:
   NOT_INSPECTED  deletes this script cannot read (equality deletes, deletion
              vectors), and the old checks don't vouch for them. No verdict earned.
   covered    deletes an old image's checks do see, so it would skip.
-  dead       delete entries that cannot apply: all older than every data file
-             and aimed at no live data file, or already removed.
+  dead       delete entries that cannot apply: position deletes aimed at no live
+             data file, or already removed.
   clean      no delete files. Nothing here can be undone by compaction.
   ERROR      could not read it. Not evidence of anything either way.
 
@@ -40,9 +40,12 @@ person must compare the data at both by time travel before doing anything. A
 rollback to the candidate also discards every later commit, and it discards the
 customer's load if this was an overwrite. The next nightly expiry can remove it.
 
-`blocks_compaction` says whether the fixed job skips the table for its deletes.
-Its rule (`delete_files_reason`) is repeated here on purpose: this script is for
-boxes still running an old image, which does not have that function.
+`blocks_compaction` says whether the current job skips the table for its
+deletes. Its rule (`delete_files_reason`) is repeated here on purpose: this
+script is for boxes still running an old image, which does not have that
+function. Images 0.11.0-0.12.x also required every data file to be newer than
+every delete, so they skip some tables this reports as not blocked: those whose
+deletes a copy-on-write rewrite left aimed at files it replaced.
 tests/test_detect.py holds the two copies to the same answers.
 
 It only ever loads table metadata and reads manifests and position-delete
@@ -94,11 +97,10 @@ class _Files:
 
     live_paths: set[str] = field(default_factory=set)
     live_rows: int = 0
-    data_sequences: list = field(default_factory=list)
+    undecodable_data: int = 0
     has_deletes: bool = False
     live_deletes: list = field(default_factory=list)
     removed_deletes: int = 0
-    delete_sequences: list = field(default_factory=list)
     equality_deletes: int = 0
 
 
@@ -108,13 +110,11 @@ def _read(table, snapshot) -> _Files:
         is_delete_manifest = manifest.content != ManifestContent.DATA
         if is_delete_manifest:
             files.has_deletes = True
-            files.delete_sequences.append(manifest.sequence_number)
         for entry in manifest.fetch_manifest_entry(io=table.io, discard_deleted=False):
             data_file = entry.data_file
             removed = entry.status == ManifestEntryStatus.DELETED
             if is_delete_manifest or data_file.content != DataFileContent.DATA:
                 files.has_deletes = True
-                files.delete_sequences.append(entry.sequence_number)
                 if data_file.content == DataFileContent.EQUALITY_DELETES:
                     files.equality_deletes += 1
                 if removed:
@@ -122,26 +122,37 @@ def _read(table, snapshot) -> _Files:
                 else:
                     files.live_deletes.append(data_file)
             elif not isinstance(entry.status, ManifestEntryStatus):
-                files.data_sequences.append(None)
+                files.undecodable_data += 1
             elif not removed:
-                files.data_sequences.append(entry.sequence_number)
                 files.live_paths.add(data_file.file_path)
                 files.live_rows += data_file.record_count
     return files
 
 
-def _older_than_every_data_file(table, files: _Files) -> bool:
-    """The guard's exemption. See delete_files_reason for why each clause is there."""
-    sequences = [*files.delete_sequences, *files.data_sequences]
+def _exemptable(table, files: _Files) -> bool:
+    """The guard's exemption short of the path check. See delete_files_reason."""
     return (
         table.metadata.format_version == 2
         and not files.equality_deletes
-        and all(sequence is not None for sequence in sequences)
-        and (
-            not files.data_sequences
-            or min(files.data_sequences) > max(files.delete_sequences)
-        )
+        and not files.undecodable_data
     )
+
+
+_DELETE_FILE_PATH_ID = 2147483546
+_DATA_FILE_SUFFIXES = (".parquet", ".avro", ".orc")
+
+
+def _single_referenced_path(delete_file) -> str | None:
+    """The guard's metadata shortcut, repeated: see maintenance._single_referenced_path."""
+    lower = (delete_file.lower_bounds or {}).get(_DELETE_FILE_PATH_ID)
+    upper = (delete_file.upper_bounds or {}).get(_DELETE_FILE_PATH_ID)
+    if not lower or lower != upper:
+        return None
+    try:
+        path = lower.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return path if path.endswith(_DATA_FILE_SUFFIXES) else None
 
 
 def _position_delete_targets(table, data_file) -> set[str] | None:
@@ -151,14 +162,19 @@ def _position_delete_targets(table, data_file) -> set[str] | None:
     manifests (`s3a://` for `s3://`, doubled slashes) and readers resolve both to
     the same object. Every set compared with these must be normalized too.
     """
-    if (
-        data_file.content != DataFileContent.POSITION_DELETES
-        or data_file.file_format != FileFormat.PARQUET
-    ):
-        return None  # Equality deletes have no targets; puffin needs a blob read.
+    if data_file.content != DataFileContent.POSITION_DELETES:
+        return None  # Equality deletes have no targets.
+    single = _single_referenced_path(data_file)
+    if single is not None:
+        return {normalize(table.io, single)}
+    if data_file.file_format != FileFormat.PARQUET:
+        return None  # Puffin needs a blob read.
     with table.io.new_input(data_file.file_path).open() as stream:
         column = pq.read_table(stream, columns=["file_path"]).column("file_path")
-    return {normalize(table.io, str(path)) for path in column.unique().to_pylist()}
+    paths = column.unique().to_pylist()
+    if any(path is None for path in paths):
+        return None  # Spec-invalid: nobody can say what it names.
+    return {normalize(table.io, path) for path in paths}
 
 
 def _normalized(table, paths) -> set[str]:
@@ -293,9 +309,7 @@ def inspect(table) -> dict:
     report["deleted_rows_on_record"] = sum(d.record_count for d in files.live_deletes)
     if not files.has_deletes:
         return {**report, "verdict": "clean", "blocks_compaction": False}
-    dead = _older_than_every_data_file(table, files) and not _aimed_at_live_data(
-        table, files
-    )
+    dead = _exemptable(table, files) and not _aimed_at_live_data(table, files)
     report["blocks_compaction"] = not dead
 
     targets, dangling_rows, unknown = _dangling_targets(table, files)

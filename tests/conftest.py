@@ -3,6 +3,7 @@ in-memory OpenTelemetry SDK to assert against."""
 
 import dataclasses
 import os
+from typing import Any
 
 import pyarrow
 import pyarrow.parquet as pq
@@ -15,6 +16,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.expressions import AlwaysTrue
+from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import (
     DataFile,
     DataFileContent,
@@ -35,6 +37,8 @@ from iceberg_maintenance.config import MIB, Config
 
 FILES = 12
 ROWS_PER_FILE = 500
+# The reserved field id of a position-delete file's `file_path` column.
+DELETE_FILE_PATH_ID = 2147483546
 
 
 # Connection fields are never dialled (the tests run against a local
@@ -158,11 +162,20 @@ def commit_delete_file(
     operation=Operation.DELETE,
     summary=None,
     spell=lambda path: path,
+    aimed_at=None,
+    bounds=False,
+    path_bound=None,
 ):
     """Commit a snapshot adding one real delete file, as DuckDB does.
 
     PyIceberg cannot write delete files, so the parquet, manifest and manifest
-    list are written by hand. It deletes the first rows of every live data file.
+    list are written by hand. It deletes the first rows of every live data file,
+    or of those `aimed_at` keeps (a predicate on the path).
+
+    `bounds` records the `file_path` column's lower and upper bounds, as DuckDB
+    2.0 does: equal when the file names one data file, which is what it writes
+    (one delete file per data file per statement). `path_bound` sets both to
+    that value instead, as a writer that truncates them would.
 
     `spell` rewrites how the delete file names each target, e.g. with a scheme
     the manifests don't use: readers resolve both to the same object.
@@ -189,6 +202,7 @@ def commit_delete_file(
     targets = [
         (spell(task.file.file_path), position)
         for task in tbl.scan().plan_files()
+        if aimed_at is None or aimed_at(task.file.file_path)
         for position in range(rows_per_data_file)
     ]
     written = pyarrow.table(
@@ -200,6 +214,18 @@ def commit_delete_file(
     with tbl.io.new_output(path).create() as stream:
         pq.write_table(written, stream)
 
+    path_bounds: dict[str, Any] = {}
+    if path_bound is not None:
+        path_bounds = {
+            "lower_bounds": {DELETE_FILE_PATH_ID: path_bound},
+            "upper_bounds": {DELETE_FILE_PATH_ID: path_bound},
+        }
+    elif bounds:
+        named = sorted(t[0].encode() for t in targets)
+        path_bounds = {
+            "lower_bounds": {DELETE_FILE_PATH_ID: named[0]},
+            "upper_bounds": {DELETE_FILE_PATH_ID: named[-1]},
+        }
     delete_file = DataFile.from_args(
         content=content if entry_content is None else entry_content,
         file_path=path,
@@ -207,6 +233,7 @@ def commit_delete_file(
         partition=Record(0) if partition is None else partition,
         record_count=written.num_rows,
         file_size_in_bytes=tbl.io.new_input(path).__len__(),
+        **path_bounds,
     )
     delete_file.spec_id = spec.spec_id
     with _Writer(
@@ -259,6 +286,51 @@ def commit_delete_file(
             ),
         ),
     )
+    tbl.refresh()
+
+
+def rewrite_files(tbl, paths):
+    """A copy-on-write rewrite of these data files, as the dlt merge does it.
+
+    Each file is read with every live position delete aimed at it applied, and
+    replaced in one overwrite by a new file of the rows that are left. The
+    delete files stay in the table untouched, so they now name dead paths.
+    """
+    deleted: dict[str, set[int]] = {}
+    data = {}
+    for manifest in tbl.current_snapshot().manifests(tbl.io):
+        for entry in manifest.fetch_manifest_entry(tbl.io, discard_deleted=True):
+            data_file = entry.data_file
+            if data_file.content == DataFileContent.DATA:
+                data[data_file.file_path] = data_file
+                continue
+            with tbl.io.new_input(data_file.file_path).open() as stream:
+                named = pq.read_table(stream)
+            for path, pos in zip(
+                named.column("file_path").to_pylist(),
+                named.column("pos").to_pylist(),
+                strict=True,
+            ):
+                deleted.setdefault(path, set()).add(pos)
+    kept = []
+    for path in paths:
+        with tbl.io.new_input(path).open() as stream:
+            rows = pq.read_table(stream)
+        gone = deleted.get(path, set())
+        kept.append(rows.filter([i not in gone for i in range(rows.num_rows)]))
+    with tbl.transaction() as tx:
+        new_files = list(
+            _dataframe_to_data_files(
+                table_metadata=tx.table_metadata,
+                df=pyarrow.concat_tables(kept).cast(tbl.schema().as_arrow()),
+                io=tbl.io,
+            )
+        )
+        with tx.update_snapshot().overwrite() as overwrite:
+            for path in paths:
+                overwrite.delete_data_file(data[path])
+            for data_file in new_files:
+                overwrite.append_data_file(data_file)
     tbl.refresh()
 
 
