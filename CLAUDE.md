@@ -78,6 +78,10 @@ Rules that keep it honest:
 
 - **CI**: GitHub Actions runs `ruff check`, `ruff format`, `ty check`, and
   `pytest` on push to master and PRs.
+- **Python version**: `.python-version` is the one source; uv runs lint and
+  tests on it, and CI fails unless every `FROM python:` in the Dockerfile is
+  the same minor. Dependabot bumps the FROM only, so move both in its PR (and
+  mind the pyiceberg wheel ceiling noted in the Dockerfile).
 - **Release**: a `v*` tag triggers a multi-arch (amd64 + arm64) Docker build +
   push to GHCR. After release, bump the image tag in the box chart's
   `values.yaml` via GitOps.
