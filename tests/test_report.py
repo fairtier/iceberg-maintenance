@@ -89,6 +89,9 @@ def test_the_status_follows_the_walk_and_the_errors(cfg):
     assert report.status_of(run_info(walked=True), RunSummary()) == "success"
     assert report.status_of(run_info(walked=True), RunSummary(errors=2)) == "partial"
     assert report.status_of(run_info(), RunSummary(errors=0)) == "failed"
+    # Walked, but something raised after: the exit code says failed, so does
+    # the report.
+    assert report.status_of(run_info(walked=True, error="x"), RunSummary()) == "failed"
 
 
 def test_scrub_removes_the_runs_credentials_and_credential_shapes(cfg):
@@ -106,6 +109,7 @@ def test_scrub_removes_the_runs_credentials_and_credential_shapes(cfg):
     for leaked in ("s3cr3t", "AKsecret", "AKIAEXAMPLE", "pw@", "abc.def", "deadbeef"):
         assert leaked not in out, out
     assert "\n" not in out
+    assert "\x00" not in report.scrub("a\x00b\x1bc", c)
     assert len(report.scrub("x" * 5000, c)) == report.ERROR_MAX_LEN
 
 
@@ -278,3 +282,36 @@ def test_main_reports_a_clean_run(table, cfg, warehouse, monkeypatch, api, tmp_p
     assert sent["run"]["status"] == "success"
     assert sent["run"]["completed_at"] >= sent["run"]["started_at"]
     assert [t["name"] for t in sent["tables"]] == ["ns.small_files"]
+
+
+def test_tonights_report_is_never_evicted_and_old_ones_age_out(tmp_path, monkeypatch):
+    box = report.Outbox(str(tmp_path))
+    old = str(uuid.uuid4())
+    monkeypatch.setattr(report.time, "time", lambda: 1_000.0)
+    box.put({"run": {"run_id": old}})
+    # A clock that stepped back: tonight's report looks older than all of them.
+    tonight = str(uuid.uuid4())
+    monkeypatch.setattr(report.time, "time", lambda: 500.0)
+    box.put({"run": {"run_id": tonight}})
+    for _ in range(report.MAX_ENTRIES):
+        monkeypatch.setattr(report.time, "time", lambda: 2_000.0)
+        box.put({"run": {"run_id": str(uuid.uuid4())}})
+    kept = [
+        r["run"]["run_id"] for r in report.Outbox(str(tmp_path)).entries(keep=tonight)
+    ]
+    assert tonight in kept and old not in kept and len(kept) == report.MAX_ENTRIES
+
+    monkeypatch.setattr(
+        report.time, "time", lambda: 2_000.0 + report.MAX_AGE_SECONDS + 1
+    )
+    assert report.Outbox(str(tmp_path)).entries(keep=tonight) == [
+        {"run": {"run_id": tonight}}
+    ]
+
+
+def test_delivery_never_raises_when_building_fails(rcfg, monkeypatch):
+    def broken(*a, **k):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(report, "build", broken)
+    report.deliver(rcfg(), run_info(), RunSummary(), sleep=no_sleep)

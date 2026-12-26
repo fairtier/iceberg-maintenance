@@ -20,9 +20,9 @@ Bounded everywhere, because this is the tail of a nightly job and must never
 become its problem:
   - `deliver` never raises; a report that cannot be built, kept or sent is
     logged and the run's exit code is what it would have been;
-  - the current report gets `SEND_ATTEMPTS` tries over at most a few
-    minutes, a waiting one a single try, and the first transient failure
-    ends the turn (the rest would fail the same way);
+  - the current report gets `SEND_ATTEMPTS` tries, a waiting one a single
+    try, the first transient failure ends the turn (the rest would fail the
+    same way), and no attempt starts after `DELIVER_BUDGET_SECONDS`;
   - the outbox holds at most `MAX_ENTRIES` reports, none older than
     `MAX_AGE_SECONDS`, oldest dropped first.
 
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -72,7 +73,11 @@ MAX_AGE_SECONDS = 30 * 24 * 3600
 # report with the next run.
 SEND_ATTEMPTS = 3
 RETRY_DELAYS_SECONDS = (10.0, 30.0)
-HTTP_TIMEOUT_SECONDS = 15.0
+# (connect, read) per request. A request that hangs costs at most this.
+HTTP_TIMEOUT_SECONDS = (5.0, 15.0)
+# No new attempt starts after this long into delivery, so a workspace API that
+# accepts connections and never answers cannot hold the CronJob for long.
+DELIVER_BUDGET_SECONDS = 180.0
 
 _SAFE_ID = re.compile(r"^[0-9a-f-]{36}$")
 _TMP_SUFFIX = ".tmp"
@@ -84,6 +89,7 @@ _BEARER = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
 _PRESIGNED = re.compile(
     r"(?i)\b(X-Amz-(?:Signature|Credential|Security-Token)|Signature|AWSAccessKeyId)=[^&\s\"']+"
 )
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 # A secret shorter than this is not replaced: it would mangle ordinary words.
 _MIN_SECRET_LEN = 4
 
@@ -107,7 +113,7 @@ class RunInfo:
 def status_of(run: RunInfo, summary: RunSummary) -> str:
     """success: every table maintained cleanly. partial: the walk finished
     with failed operations. failed: the walk did not finish."""
-    if not run.walked:
+    if not run.walked or run.error:
         return FAILED
     return PARTIAL if summary.errors else SUCCESS
 
@@ -134,6 +140,9 @@ def scrub(text: str, cfg: Config) -> str:
     text = _URL_USERINFO.sub(r"\1***@", text)
     text = _BEARER.sub(r"\1 ***", text)
     text = _PRESIGNED.sub(r"\1=***", text)
+    # Control characters out (a NUL is refused by the API's JSONB column,
+    # which would make the report fail every night until it ages out).
+    text = _CONTROL.sub(" ", text)
     text = " ".join(text.split())
     if len(text) > ERROR_MAX_LEN:
         text = text[: ERROR_MAX_LEN - 1] + "…"
@@ -242,7 +251,7 @@ class Outbox:
         except OSError:
             log.warning("could not remove the delivered report of run %s", run_id)
 
-    def entries(self) -> list[dict[str, Any]]:
+    def entries(self, keep: str = "") -> list[dict[str, Any]]:
         """Every kept report, oldest first, after dropping what is past the
         bounds. Unreadable files are removed: one bad file must not block the
         rest forever."""
@@ -252,12 +261,14 @@ class Outbox:
         kept = sorted(found.items(), key=lambda kv: kv[1][0])
         now = time.time()
         for run_id, (saved_at, _) in list(kept):
-            if now - saved_at > MAX_AGE_SECONDS:
+            if run_id != keep and now - saved_at > MAX_AGE_SECONDS:
                 log.error("dropping the undelivered report of run %s: too old", run_id)
                 self.remove(run_id)
                 kept.remove((run_id, found[run_id]))
         while len(kept) > MAX_ENTRIES:
-            run_id, _ = kept.pop(0)
+            # The oldest other than `keep` (tonight's, whatever the clock says).
+            i = next(i for i, (rid, _) in enumerate(kept) if rid != keep)
+            run_id, _ = kept.pop(i)
             log.error("dropping the undelivered report of run %s: outbox full", run_id)
             self.remove(run_id)
         return [report for _, (_, report) in kept]
@@ -289,7 +300,10 @@ class Outbox:
                 run_id = report["run"]["run_id"]
                 if name != f"{run_id}.json":
                     raise ValueError("file name does not match its run id")
-                out[run_id] = (float(data["saved_at"]), report)
+                saved_at = float(data["saved_at"])
+                if not math.isfinite(saved_at):
+                    raise ValueError("saved_at is not a time")
+                out[run_id] = (saved_at, report)
             except Exception:
                 log.exception("unreadable report %s in the outbox; removing it", name)
                 _unlink_quietly(path)
@@ -357,7 +371,8 @@ class Sender:
             return TRANSIENT
         if resp.status_code == 200:
             return DELIVERED
-        # Connect's invalid_argument (400): this report will never be taken,
+        # 400 is Connect's invalid_argument (and failed_precondition,
+        # out_of_range, which this handler does not answer): this report will never be taken,
         # so keeping it would only block nothing and fill the outbox. Every
         # other answer — unimplemented (404) from a workspace API older than
         # the reports, a 5xx, a refused token — may change, so it is kept.
@@ -390,7 +405,8 @@ def deliver(
         current = build(cfg, run, summary)
         outbox.put(current)
         sender = sender or Sender(cfg)
-        waiting = outbox.entries()
+        deadline = time.monotonic() + DELIVER_BUDGET_SECONDS
+        waiting = outbox.entries(keep=run.run_id)
         queue = [r for r in waiting if r["run"]["run_id"] == run.run_id]
         queue += [r for r in waiting if r["run"]["run_id"] != run.run_id]
         for report in queue:
@@ -398,6 +414,8 @@ def deliver(
             attempts = SEND_ATTEMPTS if run_id == run.run_id else 1
             result = TRANSIENT
             for attempt in range(attempts):
+                if time.monotonic() >= deadline:
+                    break
                 if attempt:
                     sleep(
                         RETRY_DELAYS_SECONDS[
