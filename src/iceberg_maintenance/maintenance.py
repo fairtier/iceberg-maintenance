@@ -84,7 +84,7 @@ from pyiceberg.manifest import (
 )
 from pyiceberg.table import TableProperties
 
-from . import orphans, telemetry
+from . import orphans, report, telemetry
 from .config import MIB, Config, load_config
 from .telemetry import tracer
 
@@ -118,10 +118,18 @@ class Outcome:
       disabled     the orphan sweep is switched off
       conflict     lost the commit race to a concurrent write; retried next run
       failed       raised
+
+    The counts say what a `compacted` or `expired` outcome did, for the run
+    report (report.py); every other outcome leaves them at zero.
     """
 
     kind: str
     message: str
+    files_in: int = 0
+    files_out: int = 0
+    bytes_in: int = 0
+    bytes_out: int = 0
+    snapshots_expired: int = 0
 
     def __str__(self) -> str:
         return self.message
@@ -946,6 +954,10 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
         "compacted",
         f"compacted {len(sizes)} files ({small} small, {total / MIB:.1f} MiB) into "
         f"{len(data_files)} file(s) via a streamed rewrite",
+        files_in=len(sizes),
+        files_out=len(data_files),
+        bytes_in=total,
+        bytes_out=written_bytes,
     )
 
 
@@ -994,7 +1006,11 @@ def _expire_snapshots(span: Span, table, cfg: Config) -> Outcome:
 
     table.maintenance.expire_snapshots().by_ids(expirable).commit()
     telemetry.snapshots_expired.add(len(expirable))
-    return Outcome("expired", f"expired {len(expirable)} of {len(snaps)} snapshots")
+    return Outcome(
+        "expired",
+        f"expired {len(expirable)} of {len(snaps)} snapshots",
+        snapshots_expired=len(expirable),
+    )
 
 
 def run_operation(
@@ -1027,7 +1043,9 @@ def run_operation(
     return outcome
 
 
-def run_sweep(name, table, s3_io, cfg: Config, summary: "RunSummary") -> Outcome:
+def run_sweep(
+    name, table, s3_io, cfg: Config, summary: "RunSummary"
+) -> tuple[Outcome, orphans.SweepResult]:
     """Sweep one table's orphans and fold its numbers into the run summary.
 
     A function rather than three lines in the loop for two reasons. `sweep_table`
@@ -1064,7 +1082,31 @@ def run_sweep(name, table, s3_io, cfg: Config, summary: "RunSummary") -> Outcome
     # un-compactable count, one module over.
     if outcome.kind == "skipped":
         summary.orphan_refused_tables.append(name)
-    return outcome
+    return outcome, result
+
+
+@dataclass
+class TableResult:
+    """What one run did to one table, for the run report (report.py).
+
+    The three outcomes are `Outcome.kind`s; "" is an operation that did not
+    run (the table did not load). `error` is the first failure's message,
+    unscrubbed: report.py scrubs it before it leaves the process.
+    """
+
+    name: str
+    compaction: str = ""
+    expiry: str = ""
+    orphan_sweep: str = ""
+    files_in: int = 0
+    files_out: int = 0
+    bytes_in: int = 0
+    bytes_out: int = 0
+    snapshots_expired: int = 0
+    orphan_files: int = 0
+    orphan_bytes: int = 0
+    orphan_files_deleted: int = 0
+    error: str = ""
 
 
 @dataclass
@@ -1108,6 +1150,12 @@ class RunSummary:
     # Tables whose sweep refused to run at all (see run_sweep). Named, not
     # just counted, for the same reason `unsupported_tables` is.
     orphan_refused_tables: list[str] = field(default_factory=list)
+    # What compaction and expiry did, across every table, and each table's
+    # own account — the run report's content (report.py).
+    files_compacted_in: int = 0
+    files_compacted_out: int = 0
+    snapshots_expired: int = 0
+    table_results: list[TableResult] = field(default_factory=list)
 
     @property
     def unsupported(self) -> int:
@@ -1118,9 +1166,16 @@ class RunSummary:
         return len(self.orphan_refused_tables)
 
 
-def maintain_warehouse(catalog, s3_io, cfg: Config) -> RunSummary:
-    """Compact + expire every table in the warehouse."""
-    summary = RunSummary()
+def maintain_warehouse(
+    catalog, s3_io, cfg: Config, summary: RunSummary | None = None
+) -> RunSummary:
+    """Compact + expire every table in the warehouse.
+
+    `summary` is filled as the run goes, so a caller that passes its own still
+    has the tables done so far when the walk itself raises (the catalog
+    stops answering a listing): that is what a failed run's report carries.
+    """
+    summary = RunSummary() if summary is None else summary
     for ns in all_namespaces(catalog):
         for ident in catalog.list_tables(ns):
             summary.tables += 1
@@ -1137,9 +1192,12 @@ def maintain_warehouse(catalog, s3_io, cfg: Config) -> RunSummary:
                 try:
                     with tracer.start_as_current_span("iceberg.catalog.load_table"):
                         table = catalog.load_table(ident)
-                except Exception:
+                except Exception as exc:
                     log.exception("%s: load failed", name)
                     summary.errors += 1
+                    summary.table_results.append(
+                        TableResult(name=name, error=f"load failed: {exc}")
+                    )
                     table_span.set_status(StatusCode.ERROR, "load failed")
                     # Only the failures are counted here — a table that loads
                     # goes on to be counted by the two operations below, and
@@ -1168,7 +1226,7 @@ def maintain_warehouse(catalog, s3_io, cfg: Config) -> RunSummary:
                 )
                 # And the sweep runs last, so it sees the snapshots expiry
                 # just dropped.
-                sweep = run_sweep(name, table, s3_io, cfg, summary)
+                sweep, swept = run_sweep(name, table, s3_io, cfg, summary)
 
                 # A conflict is not an error: the next run retries it. Anything
                 # that raised is, and it fails the whole job's exit code.
@@ -1183,12 +1241,54 @@ def maintain_warehouse(catalog, s3_io, cfg: Config) -> RunSummary:
                 if compaction.kind == "unsupported":
                     summary.unsupported_tables.append(name)
 
+                # Counted only for what committed: a compaction that lost
+                # its race wrote nothing that stayed.
+                summary.files_compacted_in += compaction.files_in
+                summary.files_compacted_out += compaction.files_out
+                summary.snapshots_expired += expiry.snapshots_expired
+                summary.table_results.append(
+                    _table_result(name, compaction, expiry, sweep, swept)
+                )
+
                 # Bound the run's RSS high-water to the single largest table,
                 # not the sum across the loop, before moving on.
                 del table
                 release_memory()
 
     return summary
+
+
+def _table_result(
+    name: str,
+    compaction: Outcome,
+    expiry: Outcome,
+    sweep: Outcome,
+    swept: orphans.SweepResult,
+) -> TableResult:
+    failed = [
+        f"{label}: {o.message}"
+        for label, o in (
+            ("compaction", compaction),
+            ("snapshot expiry", expiry),
+            ("orphan sweep", sweep),
+        )
+        if o.kind == "failed"
+    ]
+    return TableResult(
+        name=name,
+        compaction=compaction.kind,
+        expiry=expiry.kind,
+        orphan_sweep=sweep.kind,
+        files_in=compaction.files_in,
+        files_out=compaction.files_out,
+        bytes_in=compaction.bytes_in,
+        bytes_out=compaction.bytes_out,
+        snapshots_expired=expiry.snapshots_expired,
+        orphan_files=swept.files,
+        orphan_bytes=swept.bytes,
+        orphan_files_deleted=swept.deleted,
+        error=failed[0] if failed else "",
+    )
 
 
 def write_textfile(path: str, summary: RunSummary, cfg: Config) -> None:
@@ -1281,6 +1381,10 @@ def main() -> int:
     shutdown_telemetry = telemetry.setup(cfg)
     started = time.monotonic()
     run_outcome = "failed"
+    # The run report (report.py) is sent from the finally below whatever
+    # happens in between, so a run that dies on the catalog still says so.
+    run = report.RunInfo(run_id=str(uuid.uuid4()), started_at=report.utcnow())
+    summary = RunSummary()
     try:
         with tracer.start_as_current_span("iceberg.maintenance.run") as run_span:
             catalog = load_catalog(
@@ -1295,7 +1399,8 @@ def main() -> int:
             )
             s3_io = direct_s3_io(cfg)
 
-            summary = maintain_warehouse(catalog, s3_io, cfg)
+            maintain_warehouse(catalog, s3_io, cfg, summary)
+            run.walked = True
             run_outcome = "errors" if summary.errors else "ok"
             run_span.set_attributes(
                 {
@@ -1340,8 +1445,14 @@ def main() -> int:
                 except Exception:
                     log.exception("could not write %s", cfg.textfile_path)
             return 0
+    except Exception as exc:
+        run.error = f"{type(exc).__name__}: {exc}"
+        raise
     finally:
         telemetry.run_duration.record(
             time.monotonic() - started, {"iceberg.outcome": run_outcome}
         )
+        # Never raises, and bounded in time: a workspace API that is down
+        # costs the run a minute or two and a report kept for the next one.
+        report.deliver(cfg, run, summary)
         shutdown_telemetry()

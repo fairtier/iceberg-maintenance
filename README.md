@@ -294,6 +294,38 @@ chart). Defaults mirror that chart's `values.yaml`.
 | `ORPHAN_MIN_AGE_SECONDS`     | `604800`       | Never delete a file younger than this, however unreachable it looks (7 days) |
 | `ORPHAN_MAX_DELETES`         | `1000`         | Blast-radius cap, per table per run. Truncates loudly; the next run takes the rest |
 | `TEXTFILE_PATH`              | *(unset)*      | Write the run's numbers here as a node_exporter textfile — see below. Unset writes nothing |
+| `WORKSPACE_API_URL`          | *(unset)*      | The box workspace-api's internal port (e.g. `http://workspace-api:8081`): send the run report there — see below. Unset sends nothing |
+| `REPORT_OUTBOX_DIR`          | *(unset)*      | Directory on a volume that outlives the pod, where undelivered reports wait for the next run. Unset keeps them in memory only |
+
+### Run report to the workspace API
+
+With `WORKSPACE_API_URL` set, every run ends by sending one summary to the
+box's own workspace-api (`machine.v1.MaintenanceReportService/ReportMaintenanceRun`
+on its internal port), which its machine status shows (Console, MCP
+`machine_status`): the run's id, start and end, `status` (`success`; `partial`
+when the walk finished with failed operations; `failed` when it stopped early,
+with the reason), the sweep's mode, and the counts (tables, failed operations,
+un-compactable tables, files compacted in and out, snapshots expired, orphan
+files and bytes found, deleted, unexamined, refused tables), plus one entry per
+table (at most 1000) with its three outcomes, its counts and its first error.
+It is sent for a failed run too: that is the report that matters most. The
+token is a client-credentials grant of the same OIDC client the run uses for
+the catalog. It is box-local: nothing goes anywhere but that URL.
+
+Error text is scrubbed before it is kept or sent (`report.scrub`): the run's
+own secrets (OIDC client secret, S3 key pair) and their URL-encoded forms, URL
+userinfo, bearer tokens and presigned-URL signatures become `***`, and it is
+put on one line and cut to 500 characters. The API cuts and redacts again.
+
+A report the API does not take is kept, as the dlt-worker keeps its run
+reports: it is written to `REPORT_OUTBOX_DIR` (one `<run id>.json`, mode 0600,
+written atomically) before it is sent and removed once the API took it or
+refused it for good (HTTP 400). Tonight's report is tried three times, 10 s
+and 30 s apart; then what earlier runs kept, oldest first, once each, and the
+first miss ends the turn. Everything else, including `unimplemented` from a
+workspace API older than the reports, is kept for the next run. At most 30
+reports, none older than 30 days. Delivery never fails the run and never
+changes its exit code.
 
 ### Observability without a collector (node_exporter textfile)
 
