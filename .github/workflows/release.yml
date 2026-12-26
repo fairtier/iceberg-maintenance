@@ -9,8 +9,24 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # The tag names the image; pyproject.toml names what the image reports at
+  # run time (__version__: the tracer, the meter and service.version). Refuse
+  # a tag that differs, before anything is built or pushed: bump
+  # pyproject.toml and uv.lock in the release PR, then tag its merge commit.
+  version:
+    name: Tag matches pyproject.toml
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Tag equals pyproject.toml and uv.lock version
+        run: python3 scripts/check_version.py "$GITHUB_REF_NAME"
+
   docker:
     name: Docker
+    needs: version
     runs-on: ubuntu-latest
     permissions:
       contents: read

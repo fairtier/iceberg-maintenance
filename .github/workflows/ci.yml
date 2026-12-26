@@ -19,16 +19,27 @@ jobs:
       - name: Dockerfile Python matches .python-version
         run: |
           want=$(tr -d '[:space:]' < .python-version)
-          tags=$(sed -nE 's/^FROM .*python:([0-9.]+)-.*/\1/p' Dockerfile | sort -u)
+          froms=$(grep -E '^FROM .*python' Dockerfile || true)
+          tags=$(printf '%s\n' "$froms" | sed -nE 's/^FROM .*python:([0-9.]+)([-@ ].*)?$/\1/p')
           echo ".python-version $want, Dockerfile python: $(echo $tags)"
-          if [ -z "$want" ] || [ -z "$tags" ]; then
+          if [ -z "$want" ] || [ -z "$froms" ]; then
             echo "::error::could not read .python-version or a python FROM in the Dockerfile"
             exit 1
           fi
-          if [ "$tags" != "$want" ]; then
-            echo "::error file=Dockerfile::every python FROM must be python:$want-..., as .python-version says; move them in one PR"
+          if [ "$(printf '%s\n' "$froms" | wc -l)" -ne "$(printf '%s\n' "$tags" | grep -c .)" ]; then
+            echo "::error file=Dockerfile::every python FROM needs a python:X.Y tag; one has none"
             exit 1
           fi
+          if [ "$(printf '%s\n' "$tags" | sort -u)" != "$want" ]; then
+            echo "::error file=Dockerfile::every python FROM must be python:$want, as .python-version says; move them in one PR"
+            exit 1
+          fi
+
+      # pyproject.toml is the version the image reports; a release tag must
+      # equal it (release.yml). Here: never below the newest v* tag, and
+      # uv.lock agrees.
+      - name: pyproject version is not behind the newest release
+        run: python3 scripts/check_version.py
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
