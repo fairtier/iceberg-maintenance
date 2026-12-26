@@ -12,6 +12,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # .python-version is the one source of the Python version: uv runs lint
+      # and tests on it, and every python FROM in the Dockerfile must be the
+      # same minor. Dependabot bumps the FROM and never .python-version, so its
+      # next-minor PR stays red until .python-version moves with it.
+      - name: Dockerfile Python matches .python-version
+        run: |
+          want=$(tr -d '[:space:]' < .python-version)
+          tags=$(sed -nE 's/^FROM .*python:([0-9.]+)-.*/\1/p' Dockerfile | sort -u)
+          echo ".python-version $want, Dockerfile python: $(echo $tags)"
+          if [ -z "$want" ] || [ -z "$tags" ]; then
+            echo "::error::could not read .python-version or a python FROM in the Dockerfile"
+            exit 1
+          fi
+          if [ "$tags" != "$want" ]; then
+            echo "::error file=Dockerfile::every python FROM must be python:$want-..., as .python-version says; move them in one PR"
+            exit 1
+          fi
+
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
