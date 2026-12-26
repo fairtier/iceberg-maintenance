@@ -270,7 +270,7 @@ chart). Defaults mirror that chart's `values.yaml`.
 |-----------------------|------------------------------------------------------------------------|
 | `CATALOG_URI`         | Lakekeeper Iceberg REST catalog URL (e.g. `http://lakekeeper:8181/catalog`) |
 | `WAREHOUSE`           | Lakekeeper warehouse to maintain                                       |
-| `OIDC_CLIENT_ID`      | OAuth2 client id — a Lakekeeper warehouse **writer** principal         |
+| `OIDC_CLIENT_ID`      | OAuth2 client id — a Lakekeeper principal with `describe`, `select` and `modify` on the warehouse (no `create` needed) |
 | `OIDC_CLIENT_SECRET`  | OAuth2 client secret                                                   |
 | `OIDC_TOKEN_URL`      | OAuth2 token endpoint (Casdoor)                                        |
 | `AWS_ENDPOINT_URL`    | S3-compatible endpoint for **direct** data-file IO (bypasses the catalog's forced signer — see below) |
@@ -310,7 +310,12 @@ files and bytes found, deleted, unexamined, refused tables), plus one entry per
 table (at most 1000) with its three outcomes, its counts and its first error.
 It is sent for a failed run too: that is the report that matters most. The
 token is a client-credentials grant of the same OIDC client the run uses for
-the catalog. It is box-local: nothing goes anywhere but that URL.
+the catalog, so the API's internal port has to admit that client's
+application: workspace-api 0.73.0 and later admits its
+`INTERNAL_MAINTENANCE_APP` (default `iceberg-maintenance`, which a FairTier
+machine creates for this job) to this one RPC and nothing else. A client it
+does not admit gets `permission_denied`, and the report waits in the outbox.
+It is box-local: nothing goes anywhere but that URL.
 
 Error text is scrubbed before it is kept or sent (`report.scrub`): the run's
 own secrets (OIDC client secret, S3 key pair) and their URL-encoded forms, URL
