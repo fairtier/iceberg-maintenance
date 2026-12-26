@@ -84,7 +84,12 @@ Rules that keep it honest:
   mind the pyiceberg wheel ceiling noted in the Dockerfile).
 - **Release**: a `v*` tag triggers a multi-arch (amd64 + arm64) Docker build +
   push to GHCR. After release, bump the image tag in the box chart's
-  `values.yaml` via GitOps.
+  `values.yaml` via GitOps. `pyproject.toml`'s `version` is the one source of
+  the version (`__version__` reads it from the installed package's metadata;
+  telemetry reports it): bump it and `uv.lock` (`uv lock`) in a PR, merge,
+  then tag that commit `v<version>`. `scripts/check_version.py` refuses a tag
+  that differs (release.yml, before anything is built) and, in CI, a version
+  below the newest `v*` tag.
 
 ## Correctness invariants (do not regress)
 
