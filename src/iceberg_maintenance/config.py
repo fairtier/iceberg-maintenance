@@ -99,6 +99,16 @@ class Config:
     # is what the fleet alerts read. Empty (the default) writes nothing.
     textfile_path: str = ""
 
+    # --- Run report to the box's workspace API (see report.py) ---
+    # The internal port of the box's own workspace-api, e.g.
+    # http://workspace-api:8081. Empty (the default) sends nothing: the job
+    # runs standalone as before. The token is the OIDC client above.
+    report_url: str = ""
+    # Where reports that could not be delivered wait for the next run: a
+    # directory on a volume that outlives the pod. Empty keeps them in memory
+    # only, so an undelivered report is lost with the pod.
+    report_outbox_dir: str = ""
+
     @property
     def credential(self) -> str:
         """PyIceberg REST `credential` string (`client_id:client_secret`)."""
@@ -177,4 +187,6 @@ def load_config() -> Config:
         orphan_max_deletes=int(os.environ.get("ORPHAN_MAX_DELETES", "1000")),
         otel_enabled=_otel_enabled(),
         textfile_path=os.environ.get("TEXTFILE_PATH", ""),
+        report_url=os.environ.get("WORKSPACE_API_URL", "").strip().rstrip("/"),
+        report_outbox_dir=os.environ.get("REPORT_OUTBOX_DIR", "").strip(),
     )

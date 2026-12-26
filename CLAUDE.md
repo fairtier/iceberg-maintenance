@@ -51,6 +51,7 @@ src/iceberg_maintenance/
   orphans.py        # orphan-file sweep — the only code here that DELETES
   verify.py         # read-only pre-arming proof (python -m iceberg_maintenance.verify)
   telemetry.py      # OpenTelemetry setup + the instruments maintenance.py uses
+  report.py         # run report to the box workspace-api, with a disk outbox
 scripts/
   detect_delete_exposure.py  # read-only: may an old image have undone deletes? Not in the image
 tests/              # pytest suite (conftest.py holds the local-warehouse fixture)
@@ -90,6 +91,17 @@ Rules that keep it honest:
   then tag that commit `v<version>`. `scripts/check_version.py` refuses a tag
   that differs (release.yml, before anything is built) and, in CI, a version
   below the newest `v*` tag.
+
+## Run report
+
+`report.deliver` runs in `main`'s `finally`, for every outcome. It must never
+raise, never change the exit code, and stay bounded in time (README "Run
+report to the workspace API"). Every error string goes through
+`report.scrub` before it is kept on disk or sent; the report goes only to
+`WORKSPACE_API_URL`, the box's own workspace-api, never to a FairTier service.
+The JSON keys are the proto field names of
+`workspace-api/proto/machine.proto`; a key the proto does not have is refused
+by the API, so change both together.
 
 ## Correctness invariants (do not regress)
 
