@@ -1441,3 +1441,33 @@ def test_a_scan_that_misses_a_live_file_rewrites_nothing(table, cfg, monkeypatch
     assert "not rewritten" in outcome.message, outcome
     table.refresh()
     assert table.current_snapshot().snapshot_id == head
+
+
+def test_a_live_empty_data_file_does_not_stop_compaction(table, cfg):
+    """PyIceberg's plan skips a file with no rows; the live-set check must too."""
+    empty = f"{table.metadata.location}/data/empty.parquet"
+    pq.write_table(table.schema().as_arrow().empty_table(), empty)
+    table.add_files([empty])
+    table.refresh()
+    before = _rows(table)
+
+    outcome = compact_table(table, table.io, cfg())
+
+    assert outcome.kind == "compacted", outcome
+    table.refresh()
+    assert _rows(table) == before
+    assert empty not in _data_files(table)
+
+
+def test_bounds_that_spell_a_live_path_differently_are_not_applied(table, cfg):
+    paths = _data_files(table)
+    commit_delete_file(
+        table,
+        3,
+        partition=Record(),
+        aimed_at=lambda path: path == paths[0],
+        spell=lambda path: f"file://{path}",
+        path_bound=f"file://{paths[0]}".encode(),
+    )
+
+    _assert_left_untouched(table, cfg)

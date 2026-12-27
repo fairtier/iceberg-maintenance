@@ -325,7 +325,8 @@ class DeletePlan:
 
     targets: dict[str, list] = field(default_factory=dict)
     delete_files: list = field(default_factory=list)
-    # The `_key` of every live data file, which the rewrite must read all of.
+    # The `_key` of every live data file holding rows: the rewrite must read
+    # them all.
     live: set[str] = field(default_factory=set)
 
 
@@ -461,7 +462,7 @@ def _plan_deletes(table, snapshot) -> DeletePlan:
     seen = None
     equality = undecoded = False
     live_deletes = []
-    live: dict[str, object] = {}
+    live: dict[str, Any] = {}
     collided = False
     for manifest in snapshot.manifests(io=io):
         name = manifest.manifest_path.rsplit("/", 1)[-1]
@@ -487,8 +488,11 @@ def _plan_deletes(table, snapshot) -> DeletePlan:
                 key = _key(io, entry.data_file.file_path)
                 collided = collided or key in live
                 live[key] = entry
+    # What the scan must plan. PyIceberg's plan leaves out a file with no rows,
+    # and the swap removes one with the rest, so neither side counts them.
+    planned = {key for key, entry in live.items() if entry.data_file.record_count != 0}
     if seen is None:
-        return DeletePlan(live=set(live))
+        return DeletePlan(live=planned)
     what = f"has delete files (merge-on-read writes, {seen})"
     if table.metadata.format_version != 2:
         raise _Refused(
@@ -503,7 +507,7 @@ def _plan_deletes(table, snapshot) -> DeletePlan:
         raise _Refused(f"{what} and two live data files at one object")
 
     plan = DeletePlan(
-        delete_files=[entry.data_file for entry in live_deletes], live=set(live)
+        delete_files=[entry.data_file for entry in live_deletes], live=planned
     )
     for entry in live_deletes:
         delete_file = entry.data_file
