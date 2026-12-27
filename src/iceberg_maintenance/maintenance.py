@@ -295,14 +295,15 @@ def _single_referenced_path(delete_file) -> str | None:
 
 
 def _key(io, path: str) -> str:
-    """The object a path names, for matching a position delete to its data file.
+    """The object a path names, for noticing that a delete may reach a data file.
 
-    Literal (`orphans.normalize_literal`), not `orphans.normalize`: the rewrite
-    applies a delete to whatever file this matches, and `normalize` reads the
-    path as a URL and cuts it at `?` or `#`, so two different files could
-    match. Schemes still fold (`s3://` and `s3a://` name one object).
-    `plan_deletes` refuses a table where a data file it deletes from has a path
-    the two readings disagree on.
+    Folds schemes and slashes (`orphans.normalize_literal`), so it errs toward
+    "named": right for refusing, wrong for applying. A delete is applied only
+    where it spells the data file's `file_path` exactly, as the spec, Java and
+    PyIceberg's reader match it; a delete that reaches a file only through the
+    folding is a disagreement (`_plan_deletes`). Literal rather than
+    `orphans.normalize`, which reads the path as a URL and cuts it at `?` or
+    `#`.
     """
     return orphans.normalize_literal(io, path)
 
@@ -324,10 +325,12 @@ class DeletePlan:
 
     targets: dict[str, list] = field(default_factory=dict)
     delete_files: list = field(default_factory=list)
+    # The `_key` of every live data file, which the rewrite must read all of.
+    live: set[str] = field(default_factory=set)
 
 
-def _named_live_keys(table, delete_file, live) -> set[str]:
-    """The live data files, by key, that a position-delete file names.
+def _named_live_keys(table, delete_file, live) -> dict[str, set[str]]:
+    """The live data files, by key, that a position-delete file names, and how it spells each.
 
     From its metadata when that pins it to one file
     (`_single_referenced_path`), otherwise from its `file_path` column, which
@@ -337,13 +340,13 @@ def _named_live_keys(table, delete_file, live) -> set[str]:
     single = _single_referenced_path(delete_file)
     if single is not None:
         key = _key(table.io, single)
-        return {key} if key in live else set()
+        return {key: {single}} if key in live else {}
     if delete_file.file_format != FileFormat.PARQUET:
         raise _Refused(
             f"has a {delete_file.file_format.name.lower()} position-delete file "
             "this job cannot read"
         )
-    named = set()
+    named: dict[str, set[str]] = {}
     with table.io.new_input(delete_file.file_path).open() as stream:
         parquet = pq.ParquetFile(stream)
         for batch in parquet.iter_batches(columns=["file_path"]):
@@ -354,11 +357,11 @@ def _named_live_keys(table, delete_file, live) -> set[str]:
                     raise _Refused("has a position delete that names no file")
                 key = _key(table.io, path)
                 if key in live:
-                    named.add(key)
+                    named.setdefault(key, set()).add(path)
     return named
 
 
-def _disagreement(io, delete_entry, data_entry) -> str | None:
+def _disagreement(io, delete_entry, data_entry, spellings) -> str | None:
     """Why the readers of this table would not all apply this delete to this file.
 
     The spec applies a position delete to the data file at the path it names
@@ -387,6 +390,11 @@ def _disagreement(io, delete_entry, data_entry) -> str | None:
         )
     if orphans.normalize(io, data_file.file_path) != _key(io, data_file.file_path):
         return f"a data file path that readers resolve differently ({name})"
+    if spellings != {data_file.file_path}:
+        return (
+            f"a delete that names {name} by another spelling of its path: DuckDB "
+            "may apply it, the spec does not"
+        )
     return None
 
 
@@ -454,6 +462,7 @@ def _plan_deletes(table, snapshot) -> DeletePlan:
     equality = undecoded = False
     live_deletes = []
     live: dict[str, object] = {}
+    collided = False
     for manifest in snapshot.manifests(io=io):
         name = manifest.manifest_path.rsplit("/", 1)[-1]
         is_delete_manifest = manifest.content != ManifestContent.DATA
@@ -475,9 +484,11 @@ def _plan_deletes(table, snapshot) -> DeletePlan:
             elif not isinstance(entry.status, ManifestEntryStatus):
                 undecoded = True
             elif entry.status != ManifestEntryStatus.DELETED:
-                live[_key(io, entry.data_file.file_path)] = entry
+                key = _key(io, entry.data_file.file_path)
+                collided = collided or key in live
+                live[key] = entry
     if seen is None:
-        return DeletePlan()
+        return DeletePlan(live=set(live))
     what = f"has delete files (merge-on-read writes, {seen})"
     if table.metadata.format_version != 2:
         raise _Refused(
@@ -488,8 +499,12 @@ def _plan_deletes(table, snapshot) -> DeletePlan:
         raise _Refused(f"{what}, among them equality deletes, which match by value")
     if undecoded:
         raise _Refused(f"{what} and data entries PyIceberg cannot decode")
+    if collided:
+        raise _Refused(f"{what} and two live data files at one object")
 
-    plan = DeletePlan(delete_files=[entry.data_file for entry in live_deletes])
+    plan = DeletePlan(
+        delete_files=[entry.data_file for entry in live_deletes], live=set(live)
+    )
     for entry in live_deletes:
         delete_file = entry.data_file
         if delete_file.content != DataFileContent.POSITION_DELETES:
@@ -497,8 +512,8 @@ def _plan_deletes(table, snapshot) -> DeletePlan:
                 f"{what}: a {delete_file.content.name.lower()} entry where a delete "
                 "belongs"
             )
-        for key in _named_live_keys(table, delete_file, live):
-            why = _disagreement(io, entry, live[key])
+        for key, spellings in _named_live_keys(table, delete_file, live).items():
+            why = _disagreement(io, entry, live[key], spellings)
             if why:
                 raise _Refused(f"{what} that readers disagree on: {why}")
             plan.targets.setdefault(key, []).append(delete_file)
@@ -534,28 +549,21 @@ def _deleted_positions(table, task, deletes) -> pyarrow.Array:
     """The distinct row positions of this data file that these delete files remove.
 
     Read from each delete file's `file_path` and `pos` columns, keeping the
-    rows that name this file (by `_key`), streamed by batch. Only positions
-    inside the file count: one past its end removes nothing in any reader.
+    rows that spell this file's path exactly (`plan_deletes` refused any other
+    spelling that reaches it), streamed by batch. Only positions inside the
+    file count: one past its end removes nothing in any reader.
     """
-    key = _key(table.io, task.file.file_path)
+    path = task.file.file_path
     chunks = []
     for delete_file in deletes:
         with table.io.new_input(delete_file.file_path).open() as stream:
             parquet = pq.ParquetFile(stream)
             for batch in parquet.iter_batches(columns=["file_path", "pos"]):
                 paths = batch.column(0)
-                mine = [
-                    path
-                    for path in paths.unique().to_pylist()
-                    if path is not None and _key(table.io, path) == key
-                ]
-                if not mine:
-                    continue
                 chunks.append(
-                    pc.filter(
-                        batch.column(1),
-                        pc.is_in(paths, value_set=pyarrow.array(mine, paths.type)),
-                    ).cast(pyarrow.int64())
+                    pc.filter(batch.column(1), pc.equal(paths, path)).cast(
+                        pyarrow.int64()
+                    )
                 )
     if not chunks:
         return pyarrow.array([], pyarrow.int64())
@@ -753,7 +761,8 @@ class _DeleteEverything(_DeleteFiles):
     spec. (Java also writes the removed delete files as DELETED entries, for
     changelog readers; PyIceberg 0.12.0 cannot write a DELETES manifest, and
     nothing on a workspace reads a changelog.) The summary counts them as
-    removed, so `total-delete-files` comes out right where the parent's was.
+    removed, so `total-delete-files` is the parent's less these: right where
+    the parent's was, absent where that would go negative.
 
     Safe because of what surrounds it, not by itself: the rewrite applied
     every delete that applies (plan_deletes), and the commit asserts the
@@ -1084,6 +1093,14 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
     # memory = one chunk. A crash/OOM here leaves the table *completely
     # untouched* — nothing is committed; only orphan parquet lands in storage
     # (swept by the orphan-file follow-up).
+    # The swap removes every live data file of the snapshot, so the rewrite
+    # must have read every one: the plan's files and the manifests' must match.
+    planned = {_key(table.io, task.file.file_path) for task in tasks}
+    if planned != plan.live:
+        raise RuntimeError(
+            f"the scan planned {len(planned)} data files, the manifests hold "
+            f"{len(plan.live)} live — not rewritten"
+        )
     groups = _by_partition(table, tasks)
     write_uuid = uuid.uuid4()
     counter = itertools.count(0)

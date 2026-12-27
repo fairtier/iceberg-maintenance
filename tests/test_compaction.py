@@ -1406,3 +1406,38 @@ def test_files_from_before_a_coarser_partitioning_are_merged(warehouse, cfg):
     tbl.refresh()
     assert len(_data_files(tbl)) == 2
     assert _rows(tbl)["id"] == list(range(60))
+
+
+def test_a_delete_that_spells_a_live_path_differently_is_not_applied(table, cfg):
+    """The spec, Java and PyIceberg match a position delete's path exactly.
+
+    `file://<path>` reaches the same object but no reader applies it; DuckDB
+    might. Applying it would delete rows every reader shows, so it is a skip.
+    """
+    commit_delete_file(
+        table, 3, partition=Record(), spell=lambda path: f"file://{path}"
+    )
+
+    _assert_left_untouched(table, cfg)
+
+
+def test_a_scan_that_misses_a_live_file_rewrites_nothing(table, cfg, monkeypatch):
+    """The swap removes every live data file, so the rewrite must read them all."""
+    from pyiceberg.table import DataScan
+
+    original = DataScan.plan_files
+
+    def short(self):
+        return list(original(self))[1:]
+
+    monkeypatch.setattr(DataScan, "plan_files", short)
+    head = table.current_snapshot().snapshot_id
+
+    outcome = run_operation(
+        "t", "compact", "compaction", partial(compact_table, table, table.io, cfg())
+    )
+
+    assert outcome.kind == "failed", outcome
+    assert "not rewritten" in outcome.message, outcome
+    table.refresh()
+    assert table.current_snapshot().snapshot_id == head

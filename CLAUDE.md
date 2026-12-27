@@ -176,9 +176,14 @@ by the API, so change both together.
   positions, and the rewrite must read and write exactly the rows the
   manifests say survive (record counts less distinct in-range positions) or
   it raises before the commit
-  (`test_a_reader_that_misses_a_delete_commits_nothing`). Paths match through
-  `_key` (`normalize_literal`), never `normalize`, which cuts at `?`/`#` and
-  would apply one file's deletes to another. The swap's `_DeleteEverything`
+  (`test_a_reader_that_misses_a_delete_commits_nothing`). A delete is applied
+  only where it spells the data file's `file_path` exactly (as the spec, Java
+  and PyIceberg match); `_key` (`normalize_literal`, never `normalize`, which
+  cuts at `?`/`#`) folds schemes and slashes only to *notice* a delete that
+  reaches a file, which is then a refusal
+  (`test_a_delete_that_spells_a_live_path_differently_is_not_applied`). The
+  scan must have planned every live data file of the manifests, since the swap
+  removes them all (`test_a_scan_that_misses_a_live_file_rewrites_nothing`). The swap's `_DeleteEverything`
   leaves every DELETES manifest out, so a compacted table has no delete files;
   that is safe only because the commit asserts the snapshot the rewrite read
   (`test_a_delete_committed_during_the_rewrite_survives`). A table with at
