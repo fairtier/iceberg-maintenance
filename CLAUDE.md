@@ -35,7 +35,7 @@ zero errors before committing.
 `pyiceberg` is pinned **exactly** to `0.12.0` — do not loosen it. The
 compaction rewrite depends on PyIceberg-internal helpers
 (`_dataframe_to_data_files`, `ArrowScan._record_batches_from_scan_tasks_and_deletes`,
-and `_DeleteFiles`, which `_DeleteEverything` subclasses), which is only safe
+and `_DeleteFiles`, which `_ReplaceEverything` subclasses), which is only safe
 because the version is frozen.
 0.12.0 added a public streaming `Transaction.overwrite`, and it is **not** a
 replacement: it writes the parquet inside the transaction, which would fuse the
@@ -118,9 +118,19 @@ by the API, so change both together.
   That OOM-killed the 1Gi nightly job on 2026-07-31; `stream_batches` and
   `tests/test_compaction.py::test_stream_batches_reads_one_file_at_a_time`
   exist to keep it out. "OOM is a bug, not a small box."
-- **Atomic swap.** The old-files delete (data and delete files) and new-files
-  append commit in a single transaction; a crash before commit leaves the table completely untouched
-  (only orphan parquet in storage, which the sweep below reclaims).
+- **Atomic swap, one `replace` snapshot.** The old files (data and delete
+  files) go and the new data files come in one snapshot whose operation is
+  `replace` (`_ReplaceEverything`): no intermediate snapshot (0.15.0 committed
+  a `delete` that left the table empty, then an `append`), and readers that
+  follow appends do not take the compaction for new rows
+  (`test_the_swap_is_one_replace_snapshot`). Its manifest list is the
+  rewrite's manifest alone: no DELETED entries for what it removed, and no
+  carried-over manifest of an earlier delete's DELETED entries, because the
+  sweep counts DELETED entries as references and would never free those files
+  (`test_files_an_earlier_delete_removed_are_released_after_a_compaction`).
+  A crash before commit leaves the
+  table completely untouched (only orphan parquet in storage, which the sweep
+  below reclaims).
 - **The sweep refuses before it deletes.** `orphans.py` is the only code here
   that removes files, so every ambiguity resolves to *keep*: it subtracts a
   superset (every retained snapshot, every manifest, every entry including
@@ -157,8 +167,8 @@ by the API, so change both together.
   re-offers the finished rewrite to a catalog that did not answer (connection
   error, 5xx) because the rewrite is the expensive half and the commit is one
   HTTP call. It must never retry a lost race (`_LOST_RACE`), and must never rebase the swap onto a
-  snapshot a concurrent writer produced — the swap is
-  `delete(ALWAYS_TRUE) + append`, so that would drop their rows
+  snapshot a concurrent writer produced — the swap replaces every live
+  file, so that would drop their rows
   (`test_a_concurrent_write_during_the_retry_is_not_clobbered` for our retry,
   `test_the_inner_retry_does_not_clobber_a_concurrent_writer` for pyiceberg's).
   Pyiceberg's own retry does rebase, and misses a racing delete in a snapshot
@@ -183,7 +193,7 @@ by the API, so change both together.
   reaches a file, which is then a refusal
   (`test_a_delete_that_spells_a_live_path_differently_is_not_applied`). The
   scan must have planned every live data file of the manifests, since the swap
-  removes them all (`test_a_scan_that_misses_a_live_file_rewrites_nothing`). The swap's `_DeleteEverything`
+  removes them all (`test_a_scan_that_misses_a_live_file_rewrites_nothing`). The swap's `_ReplaceEverything`
   leaves every DELETES manifest out, so a compacted table has no delete files;
   that is safe only because the commit asserts the snapshot the rewrite read
   (`test_a_delete_committed_during_the_rewrite_survives`). A table with at

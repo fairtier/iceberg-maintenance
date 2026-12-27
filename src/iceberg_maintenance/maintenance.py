@@ -69,7 +69,7 @@ from pyiceberg.expressions import AlwaysTrue
 
 # NOTE: `_dataframe_to_data_files`, `_record_batches_from_scan_tasks_and_deletes`
 # (used via ArrowScan in stream_batches) and `_DeleteFiles` (subclassed by
-# _DeleteEverything) are PyIceberg-internal (underscore) helpers. Depending on
+# _ReplaceEverything) are PyIceberg-internal (underscore) helpers. Depending on
 # them is deliberate and safe *because the version is pinned* (pyproject.toml
 # pins pyiceberg==0.12.0) — internals can't shift under a frozen pin. `_dataframe_to_data_files` is the same function
 # `Table.overwrite` calls; we drive it directly to keep the parquet writing
@@ -90,7 +90,7 @@ from pyiceberg.manifest import (
 )
 from pyiceberg.table import TableProperties
 from pyiceberg.table.snapshots import Operation, Summary
-from pyiceberg.table.update.snapshot import _DeleteFiles
+from pyiceberg.table.update.snapshot import _DeleteFiles, _SnapshotProducer
 from pyiceberg.typedef import EMPTY_DICT
 
 from . import orphans, report, telemetry
@@ -421,7 +421,7 @@ def plan_deletes(table, snapshot) -> DeletePlan | str:
     DATA manifest. Removed entries are read too; they apply to nothing.
 
     The rewrite applies position deletes itself, by path, and the swap then
-    drops every delete file (see `_DeleteEverything`). That is safe only where
+    drops every delete file (see `_ReplaceEverything`). That is safe only where
     every reader applies each delete the same way, so the plan is refused (a
     reason string, reported `unsupported`) unless all of this holds:
 
@@ -754,35 +754,73 @@ def _small_files_saved(groups, cfg: Config) -> int:
     return saved
 
 
-class _DeleteEverything(_DeleteFiles):
-    """`delete(ALWAYS_TRUE)` that takes the table's delete files with its data files.
+class _ReplaceEverything(_DeleteFiles):
+    """The swap: one `replace` snapshot that trades every live file for ours.
 
-    PyIceberg's own carries every non-DATA manifest forward, which is right for
-    a delete that leaves rows behind and wrong for the swap: once every data
-    file is gone, no delete has anything left to name. So the snapshot it
-    commits lists DATA manifests only. A file a snapshot's manifest list does
-    not reach is not in that snapshot; that is all removing one is in the
-    spec. (Java also writes the removed delete files as DELETED entries, for
-    changelog readers; PyIceberg 0.12.0 cannot write a DELETES manifest, and
-    nothing on a workspace reads a changelog.) The summary counts them as
-    removed, so `total-delete-files` is the parent's less these: right where
-    the parent's was, absent where that would go negative.
+    Iceberg's `replace` is the compaction operation: data and delete files
+    removed, data files added, the rows unchanged. One snapshot, so there is
+    no intermediate state to time-travel to (the 0.15.0 swap committed a
+    `delete` that left the table empty, then an `append`), and readers that
+    follow a table incrementally by its appends skip it, as they must: no row
+    is new. PyIceberg 0.12.0 has no rewrite producer, so this is its delete
+    producer (it plans and counts what `delete(ALWAYS_TRUE)` would remove:
+    every live data file) with our files added to the same snapshot.
+
+    PyIceberg's delete carries every non-DATA manifest forward, which is right
+    for a delete that leaves rows behind and wrong for the swap: once every
+    data file is gone, no delete has anything left to name. It also carries
+    forward DATA manifests that hold only DELETED entries from an earlier
+    snapshot. So the snapshot this commits lists only the manifest of our
+    files. A file a snapshot's manifest
+    list does not reach is not in that snapshot; that is all removing one is
+    in the spec. Java also writes the removed files as DELETED entries, for
+    changelog readers; this writes none, for data files either. Changelog
+    readers skip a `replace`, nothing on a workspace reads one, and the orphan
+    sweep counts DELETED entries as references (orphans.py), so with them the
+    old generation would stay in storage for as long as this snapshot is the
+    newest, which on a table nobody writes again is forever. The summary still
+    counts every removed file, so `total-data-files` and `total-delete-files`
+    are the parent's less these: right where the parent's were, absent where
+    that would go negative.
 
     Safe because of what surrounds it, not by itself: the rewrite applied
-    every delete that applies (plan_deletes), and the commit asserts the
-    branch is still at the snapshot the rewrite read, so the deletes this
-    drops are exactly those it applied, and dead ones. A delete committed in
+    every delete that applies (plan_deletes) and wrote exactly the surviving
+    rows, and the commit asserts the branch is still at the snapshot the
+    rewrite read, so the files this removes are exactly those it read, and
+    the deletes it drops those it applied, and dead ones. A write committed in
     between loses the race for us.
     """
 
     _dropped_deletes: tuple = ()
 
+    def _commit(self):
+        # `_DeleteFiles` commits nothing when no data file matched, which here
+        # would throw away the files we add. The rewrite read rows from live
+        # data files, so none matching means the plan is not this table's.
+        if not self._compute_deletes[1]:
+            raise RuntimeError("the swap found no live data file to replace")
+        return _SnapshotProducer._commit(self)
+
+    def _deleted_entries(self) -> list:
+        # Planned (and counted in `_deleted_data_files`) by `_compute_deletes`,
+        # never written: see the class docstring.
+        self._compute_deletes  # noqa: B018 -- plans the removal
+        return []
+
     def _existing_manifests(self) -> list:
-        kept = []
         dropped = []
         for manifest in super()._existing_manifests():
             if manifest.content == ManifestContent.DATA:
-                kept.append(manifest)
+                # Under ALWAYS_TRUE every live data entry is planned for
+                # removal, so what comes back holds DELETED entries only, and
+                # carrying it would keep the files they name referenced (see
+                # above). A live entry here would be a plan this swap does not
+                # understand: refuse it rather than keep or drop its rows.
+                if manifest.fetch_manifest_entry(io=self._io, discard_deleted=True):
+                    raise RuntimeError(
+                        "the swap would keep a live data manifest "
+                        f"({manifest.manifest_path.rsplit('/', 1)[-1]})"
+                    )
             else:
                 dropped += [
                     entry.data_file
@@ -791,15 +829,22 @@ class _DeleteEverything(_DeleteFiles):
                     )
                 ]
         self._dropped_deletes = tuple(dropped)
-        return kept
+        return []
 
     def _summary(self, snapshot_properties: dict[str, str] = EMPTY_DICT) -> Summary:
+        # PyIceberg's summary arithmetic refuses `replace` (it implements
+        # append, overwrite and delete only), though the totals it keeps do
+        # not depend on the operation. So count as an overwrite, which adds
+        # and removes files like this does, and label the result `replace`.
         removed = self._deleted_data_files
         self._deleted_data_files = removed | set(self._dropped_deletes)
+        self._operation = Operation.OVERWRITE
         try:
-            return super()._summary(snapshot_properties)
+            summary = super()._summary(snapshot_properties)
         finally:
             self._deleted_data_files = removed
+            self._operation = Operation.REPLACE
+        return Summary(Operation.REPLACE, **summary.additional_properties)
 
 
 def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
@@ -823,9 +868,9 @@ def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
       yielding is correct (the caller reports `conflict` and the next night
       retries). PyIceberg's own retry would rebase instead of yielding, so it
       is switched off — see `_without_inner_retry`.
-    - **It does not re-aim the swap at a table that moved.** The swap is
-      `delete(ALWAYS_TRUE) + append(our files)`, dropping every delete file
-      with the data (`_DeleteEverything`), which is only safe against the
+    - **It does not re-aim the swap at a table that moved.** The swap
+      replaces every live file with ours, dropping every delete file with the
+      data (`_ReplaceEverything`), which is only safe against the
       snapshot it was planned on. Refreshing onto a snapshot a *concurrent*
       writer produced would make that delete succeed — and silently drop their
       rows. So a refresh that finds an unfamiliar snapshot ends the attempt as
@@ -839,16 +884,21 @@ def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
     for attempt in range(1, max(cfg.commit_max_attempts, 1) + 1):
         _without_inner_retry(table)
         try:
-            with table.transaction() as tx:
-                # What `tx.delete(AlwaysTrue())` does, short of a rewrite it
-                # never needs (every file matches), plus the delete files.
-                with _DeleteEverything(
-                    operation=Operation.DELETE, transaction=tx, io=tx._table.io
-                ) as delete:
-                    delete.delete_by_predicate(AlwaysTrue())
-                with tx._append_snapshot_producer(_COMPACTED) as append_files:
-                    for data_file in data_files:
-                        append_files.append_data_file(data_file)
+            # What `tx.delete(AlwaysTrue())` plans, short of a rewrite it never
+            # needs (every file matches), plus the delete files and our files,
+            # in one snapshot.
+            with (
+                table.transaction() as tx,
+                _ReplaceEverything(
+                    operation=Operation.REPLACE,
+                    transaction=tx,
+                    io=tx._table.io,
+                    snapshot_properties=_COMPACTED,
+                ) as swap,
+            ):
+                swap.delete_by_predicate(AlwaysTrue())
+                for data_file in data_files:
+                    swap.append_data_file(data_file)
             return attempt
         except _LOST_RACE:
             raise
@@ -1235,12 +1285,12 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
             f"skipped: scan produced no rows ({len(sizes)} files planned) — table left untouched",
         )
 
-    # Phase 2 (fast; metadata-only): one transaction that atomically drops every
-    # old data file and adds the new ones. delete(AlwaysTrue()) on a delete-free
-    # table is a whole-file metadata delete (no copy-on-write read). The
-    # transaction commits BOTH the delete and the append together, and — since
-    # Transaction.__exit__ commits only when no exception propagates — a crash
-    # here also leaves the table untouched. A concurrent dlt load that advanced
+    # Phase 2 (fast; metadata-only): one `replace` snapshot that atomically
+    # drops every old data and delete file and adds the new ones
+    # (_ReplaceEverything; removing every file is a whole-file metadata
+    # delete, no copy-on-write read). No intermediate snapshot exists, and —
+    # since Transaction.__exit__ commits only when no exception propagates — a
+    # crash here also leaves the table untouched. A concurrent dlt load that advanced
     # the branch loses the commit race (_LOST_RACE, caught by the caller and
     # retried next night), exactly as the stock overwrite would.
     #

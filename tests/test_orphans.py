@@ -457,3 +457,27 @@ def test_spellings_and_round_trips():
     assert orphans.round_trips(io, "s3", "b/t/ts=2024-01-01%3A00/x.parquet")
     for key in ("b/t/x#1.parquet", "b/t/x?1.parquet", "b/t/x\t1.parquet"):
         assert not orphans.round_trips(io, "s3", key), key
+
+
+def test_files_an_earlier_delete_removed_are_released_after_a_compaction(table, cfg):
+    """A whole-file delete leaves a manifest of DELETED entries behind.
+
+    The swap must not carry it into its snapshot: the sweep counts DELETED
+    entries as references, so the file they name would never be freed.
+    """
+    before = {task.file.file_path for task in table.scan().plan_files()}
+    table.delete("payload == 'row-0'")
+    table.refresh()
+    removed = before - {task.file.file_path for task in table.scan().plan_files()}
+    assert removed
+    assert compact_table(table, table.io, cfg()).kind == "compacted"
+    table.refresh()
+    expiring = cfg(max_snapshot_age_ms=0, min_snapshots_to_keep=1)
+    assert expire_snapshots(table, expiring).kind == "expired"
+    table.refresh()
+
+    result = sweep_table(table, _io(), cfg(orphan_sweep_mode="delete"), now=LATER)
+
+    assert result.outcome.kind == "swept", result.outcome
+    for path in before:
+        assert not os.path.exists(path)

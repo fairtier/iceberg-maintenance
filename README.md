@@ -29,7 +29,10 @@ For every table in the warehouse:
    (`REWRITE_CHUNK_BYTES` per flush), so peak memory is **O(1) in table size** —
    there is no size cap, and the job cannot OOM on a large table. The swap (drop
    every old data file and every delete file, add the new ones) is a single
-   atomic Iceberg transaction.
+   atomic Iceberg snapshot with the operation `replace`, the one Iceberg names
+   for compaction: no intermediate snapshot with an empty table to time-travel
+   to, and readers that follow a table by its appends skip it, since no row is
+   new.
 
    **Delete files are applied, then dropped.** DuckDB writes `DELETE`,
    `UPDATE` and `MERGE` as merge-on-read position deletes (so do dbt's
@@ -87,9 +90,9 @@ corrupted data).
 > sweep. Two things the retry will not do: retry a **lost race**
 > (`CommitFailedException` — the rewrite is stale, yield; pyiceberg's own inner
 > retry, which would rebase instead, is switched off for the swap), or re-aim
-> the swap at a snapshot a **concurrent writer** produced (the swap is
-> `delete(ALWAYS_TRUE) + append`, and rebasing it onto someone else's snapshot
-> would silently drop their rows). A `500`/`502`/`504` says *state unknown*, so
+> the swap at a snapshot a **concurrent writer** produced (the swap replaces
+> every live file, and rebasing it onto someone else's snapshot would silently
+> drop their rows). A `500`/`502`/`504` says *state unknown*, so
 > the retry re-reads the table first: if the swap landed and only the response
 > was lost, it stops there rather than minting a second identical snapshot.
 
