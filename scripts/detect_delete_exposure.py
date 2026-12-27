@@ -40,12 +40,16 @@ person must compare the data at both by time travel before doing anything. A
 rollback to the candidate also discards every later commit, and it discards the
 customer's load if this was an overwrite. The next nightly expiry can remove it.
 
-`blocks_compaction` says whether the current job skips the table for its
-deletes. Its rule (`delete_files_reason`) is repeated here on purpose: this
-script is for boxes still running an old image, which does not have that
-function. Images 0.11.0-0.12.x also required every data file to be newer than
-every delete, so they skip some tables this reports as not blocked: those whose
-deletes a copy-on-write rewrite left aimed at files it replaced.
+`blocks_compaction` says whether images 0.13.0-0.14.x skip the table for its
+deletes: whether any live delete still applies. Their rule
+(`delete_files_reason`) is repeated here on purpose: this script is for boxes
+still running an old image, which does not have that function. Images
+0.11.0-0.12.x also required every data file to be newer than every delete, so
+they skip some tables this reports as not blocked: those whose deletes a
+copy-on-write rewrite left aimed at files it replaced. From 0.15.0 the job
+applies such deletes in its rewrite instead, and its swap drops every delete
+file, dead ones included, which removes this script's evidence from the
+current snapshot: run it before a box gets that image.
 tests/test_detect.py holds the two copies to the same answers.
 
 It only ever loads table metadata and reads manifests and position-delete

@@ -28,8 +28,23 @@ For every table in the warehouse:
    data file open at a time) through a chunked read → write
    (`REWRITE_CHUNK_BYTES` per flush), so peak memory is **O(1) in table size** —
    there is no size cap, and the job cannot OOM on a large table. The swap (drop
-   every old data file, add the new ones) is a single atomic Iceberg
-   transaction.
+   every old data file and every delete file, add the new ones) is a single
+   atomic Iceberg transaction.
+
+   **Delete files are applied, then dropped.** DuckDB writes `DELETE`,
+   `UPDATE` and `MERGE` as merge-on-read position deletes (so do dbt's
+   `delete+insert` and `merge` incremental models), one delete file per data
+   file a statement touches, and every reader then plans over all of them. The
+   rewrite drops the rows they name itself, by path, from the delete files'
+   own `file_path`/`pos` columns, and the swap leaves the delete files out, so
+   a compacted table has none. A table carrying at least `MIN_DELETE_FILES`
+   delete files is rewritten whatever the small-file gates below say. Before
+   committing, the job checks that the rows it read and wrote equal what the
+   manifests and the delete files say survive (every file's record count less
+   its distinct deleted positions); a mismatch fails the table, commits
+   nothing, and leaves only orphan parquet. Tables where that cannot be done
+   the way every reader would are skipped, see
+   [Deliberately not handled](#deliberately-not-handled).
 
    A rewrite also has to be worth it. A data file holds one partition, so a table
    with one small file in each of 400 partitions would come out as it went in. The
@@ -164,35 +179,49 @@ armed run.
 
 ### Deliberately not handled
 
-- **Tables with delete files** (DuckFlight/DuckDB merge-on-read writes) — a
-  copy-on-write rewrite isn't safe for them, so compaction skips them loudly.
-  Snapshot expiry still runs (it never touches data files). "Has delete files"
-  is read from the current snapshot's manifests: the summary's
-  `total-delete-files` is absent on tables DuckDB 1.5.3/1.5.4 wrote, and
-  PyIceberg's scan does not match DuckDB 1.5.x deletes to data files on a
-  partition-evolved table. Trusting either let a rewrite bring deleted rows
-  back. The exception is delete files no data file can be affected by: a v2
-  table with no equality deletes whose live position deletes name no live data
-  file still compacts, whatever the sequence numbers, because a position delete
-  applies only to the file at the path it names. That is what a truncate or
-  replace carries forward, and what a copy-on-write rewrite of the files a
-  DuckDB `DELETE` named leaves behind. Which files a delete names is read from
-  its `file_path` bounds when they are equal (DuckDB 2.0 writes one delete file
-  per data file, with both bounds set to its path), and from the file
-  otherwise. Those delete files stay in the table's metadata: PyIceberg has no
-  way to remove one. Nothing cleans them up, so they accumulate with every
-  DuckDB `DELETE` that a rewrite later outlives, and readers plan over all of
-  them. A table with a position delete that still names a live file stays
-  skipped until another writer (a copy-on-write merge) rewrites that file;
-  this job never does. A manifest that cannot be read fails the table (`failed`, non-zero
-  exit, no heartbeat) with nothing written.
+- **Delete files the table's readers would not all apply alike** — skipped
+  loudly (`unsupported`), snapshot expiry still runs. Which deletes a table
+  has is read from the current snapshot's manifests, never from the summary's
+  `total-delete-files` (absent on tables DuckDB 1.5.3/1.5.4 wrote, stale after
+  a truncate) or PyIceberg's matching of deletes to data files (it matches
+  DuckDB 1.5.x deletes on a partition-evolved table to nothing). Trusting
+  either once let a rewrite bring deleted rows back. Compacted only if all of
+  this holds (`plan_deletes`):
+  - a format v2 table (the swap cannot commit v3, v1 has no deletes);
+  - no equality deletes, removed or not. Nothing on a workspace writes them:
+    DuckDB 2.0.1 writes position deletes only, and dlt and PyIceberg rewrite
+    data files instead;
+  - every data entry decoded, and every manifest parsed;
+  - every live position delete readable here: parquet, or pinned to one data
+    file by equal `file_path` bounds that end in a data file's name (DuckDB 2.0
+    writes them so; a bound cut to 16 characters does not), and naming no null
+    path;
+  - every live data file such a delete names is one the spec applies it to:
+    not newer than the delete (sequence numbers) and in its partition. DuckDB
+    applies a position delete by path alone, the spec and so Java and
+    PyIceberg only under those two conditions; where they differ (DuckDB 1.5.x
+    on a repartitioned table, or a file re-added at a path an old delete
+    names) the engines already disagree about the table and no rewrite can
+    pick for them.
+
+  A position delete aimed at no live data file removes no row, whatever the
+  sequence numbers: what a truncate, a replace or a copy-on-write rewrite of
+  the files it named (the dlt merge) leaves behind. It is not read, and the
+  swap drops it with the rest. A manifest or delete file that cannot be read
+  fails the table (`failed`, non-zero exit, no heartbeat) with nothing written.
 
   `scripts/detect_delete_exposure.py` is the read-only check for what older
   images did: it reports per table whether a rewrite may already have undone
   deletes, unconfirmed, or still would. It is not in the image; its docstring has
   the verdicts and how to run it.
 
-  **Rollout — known limits.** This image stops new damage; it does not detect
+  From 0.15.0 the swap also drops the dead delete files that are this
+  script's evidence: once a table compacts, its current snapshot no longer
+  shows what an old rewrite left, and expiry removes the older snapshots that
+  do within `MAX_SNAPSHOT_AGE_MS`. On a box that never ran the script, run it
+  before that image arrives.
+
+  **Rollout — known limits** (from 0.11.0, when the skip came in). That image stopped new damage; it does not detect
   old damage. A table an older image already rewrote has its deletes dead, so
   it compacts normally, stays out of `tables_unsupported`, and nothing alerts.
   And the nightly expiry (`MAX_SNAPSHOT_AGE_MS`, 7 days by default) removes its
@@ -284,6 +313,7 @@ chart). Defaults mirror that chart's `values.yaml`.
 | `AWS_REGION`                 | `auto`         | S3 region (`auto` for Cloudflare R2)                                        |
 | `SMALL_FILE_MAX_BYTES`       | `8388608`      | A data file below this counts as "small". Judges *on-disk parquet* bytes while `REWRITE_CHUNK_BYTES` bounds *in-memory Arrow* bytes — keep it below the compacted output size or every rewrite re-qualifies its own output (see `config.py`) |
 | `MIN_INPUT_FILES`            | `8`            | Compact only when a table has at least this many small files               |
+| `MIN_DELETE_FILES`           | `8`            | Compact a table carrying at least this many delete files, whatever `MIN_INPUT_FILES` and `REWRITE_MIN_SMALL_FRACTION` say (deletes applied, delete files dropped). Below it, deletes are applied and dropped only when the small-file gates elect the table |
 | `REWRITE_MIN_SMALL_FRACTION` | `0.3`          | Write-amplification gate: rewrite only when small files are ≥ this fraction of the table by bytes |
 | `COMMIT_MAX_ATTEMPTS`        | `5`            | Offers of the finished rewrite to an *unavailable* catalog before giving up. A lost commit race is never retried |
 | `COMMIT_RETRY_BACKOFF_SECONDS` | `15`         | First backoff between those attempts; doubles (15s, 30s, 60s, 120s) |
@@ -370,8 +400,8 @@ Three things about it are deliberate:
   not mounted; the staleness alert covers a heartbeat that stops arriving.
 
 `tables_unsupported` is the one worth wiring an alert to. It counts tables
-compaction can never run on as things stand — delete files that may still
-apply, or manifests PyIceberg cannot decode — as distinct from the `skipped` outcome, which is the
+compaction can never run on as things stand — delete files its readers would
+not all apply alike, or manifests PyIceberg cannot decode — as distinct from the `skipped` outcome, which is the
 write-amplification gate declining a healthy table and is normal every night.
 Because the manifest check runs ahead of the size gates, the number answers
 "how much of this warehouse can compaction never repair", not "how much of it
@@ -399,7 +429,8 @@ iceberg.maintenance.run
 └── iceberg.maintenance.table                  iceberg.table, iceberg.namespace
     ├── iceberg.catalog.load_table
     ├── iceberg.compact                        iceberg.outcome + the input/small
-    │   ├── iceberg.compact.check_deletes        file counts every gate decided on
+    │   ├── iceberg.compact.check_deletes        file counts every gate decided on,
+    │   │                                        and the delete files (`.delete.*`)
     │   ├── iceberg.compact.plan
     │   ├── iceberg.compact.check_manifests
     │   ├── iceberg.compact.rewrite            one "chunk written" event per flush

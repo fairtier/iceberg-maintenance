@@ -23,14 +23,18 @@ Every per-table operation reports an `Outcome` — a label a metric can count
 plus the sentence a human reads — and the whole run is one trace when a
 collector is configured (see telemetry.py).
 
-Deliberately NOT handled here:
-  - tables with delete files that may still apply (DuckFlight/DuckDB writes are
-    merge-on-read) — the rewrite reads data files without applying deletes, so
-    those tables are skipped loudly, see delete_files_reason for the one
-    exemption (snapshot expiry still runs — it never touches data files);
-  - tables whose manifests PyIceberg cannot decode faithfully (DuckDB's
-    Iceberg writer) — skipped loudly for the same reason, see
-    unrewritable_manifest_reason.
+Tables with position deletes (DuckDB's DELETE/UPDATE/MERGE, so dbt's
+`delete+insert` and `merge` models, are merge-on-read) are compacted too: the
+rewrite applies the deletes itself, by path, and the swap drops every delete
+file, so the result has none (see plan_deletes). A table that has them is due
+once it carries MIN_DELETE_FILES of them, whatever the small-file gates say.
+
+Deliberately NOT handled here, each skipped loudly as `unsupported` (snapshot
+expiry still runs — it never touches data files):
+  - deletes the table's readers do not all apply alike, equality deletes, and
+    delete files on a v3 table — see plan_deletes;
+  - tables whose manifests PyIceberg cannot decode faithfully (DuckDB 1.x's
+    Iceberg writer) — see unrewritable_manifest_reason.
 
 The full design lives in docs/plans/iceberg-maintenance.md in the FairTier
 platform repo.
@@ -46,8 +50,10 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
+from typing import Any
 
 import pyarrow
+import pyarrow.compute
 import pyarrow.parquet as pq
 import requests
 from opentelemetry.trace import Span, StatusCode
@@ -61,11 +67,11 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.expressions import AlwaysTrue
 
-# NOTE: `_dataframe_to_data_files` and `_record_batches_from_scan_tasks_and_deletes`
-# (used via ArrowScan in stream_batches) are PyIceberg-internal (underscore)
-# helpers. Depending on them is deliberate and safe *because the version is
-# pinned* (pyproject.toml pins pyiceberg==0.12.0) — internals can't shift under
-# a frozen pin. `_dataframe_to_data_files` is the same function
+# NOTE: `_dataframe_to_data_files`, `_record_batches_from_scan_tasks_and_deletes`
+# (used via ArrowScan in stream_batches) and `_DeleteFiles` (subclassed by
+# _DeleteEverything) are PyIceberg-internal (underscore) helpers. Depending on
+# them is deliberate and safe *because the version is pinned* (pyproject.toml
+# pins pyiceberg==0.12.0) — internals can't shift under a frozen pin. `_dataframe_to_data_files` is the same function
 # `Table.overwrite` calls; we drive it directly to keep the parquet writing
 # OUTSIDE the transaction, which the public API does not allow and which the
 # commit retry requires (see the long note in compact_table). Revisit on every
@@ -83,10 +89,17 @@ from pyiceberg.manifest import (
     ManifestEntryStatus,
 )
 from pyiceberg.table import TableProperties
+from pyiceberg.table.snapshots import Operation, Summary
+from pyiceberg.table.update.snapshot import _DeleteFiles
+from pyiceberg.typedef import EMPTY_DICT
 
 from . import orphans, report, telemetry
 from .config import MIB, Config, load_config
 from .telemetry import tracer
+
+# pyarrow generates its compute functions at import, so a type checker sees
+# none of them.
+pc: Any = pyarrow.compute
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("maintenance")
@@ -108,7 +121,8 @@ class Outcome:
       skipped      compaction declined this table for now (write amplification,
                    or a scan that surprised us by yielding no rows)
       unsupported  compaction can never run here as things stand: delete files
-                   that may still apply, or manifests PyIceberg cannot decode
+                   the table's readers would not all apply alike, equality or
+                   v3 deletes, or manifests PyIceberg cannot decode
       empty        no snapshot at all
       expired      snapshots were expired
       nothing      expiry had nothing outside the window and floor
@@ -184,7 +198,7 @@ def all_namespaces(catalog):
     return out
 
 
-def stream_batches(scan, tasks):
+def stream_batches(scan, tasks, deletes=None):
     """Yield the scan's record batches lazily — one data file, one batch at a time.
 
     Deliberately NOT `scan.to_arrow_batch_reader()`. Despite the name (and its
@@ -209,10 +223,12 @@ def stream_batches(scan, tasks):
     generator: one file open at a time, one batch in flight, and the reader
     only advances when we ask for the next batch.
 
-    Passing `deletes_per_file={}` is correct, not a shortcut: `compact_table`
-    rewrites a table only if `delete_files_reason` found no delete files, or only
-    position deletes none of which names a data file read here, so there are
-    none to apply.
+    Deletes are never PyIceberg's matching (`task.delete_files`), which misses
+    some (see plan_deletes). `deletes`, when given, is called with each task
+    as the reader reaches it and returns the row positions to drop from that
+    file, or None; PyIceberg then drops them as it would its own. Without it
+    nothing is dropped: right for a read that counts what the data files hold
+    (verify.py), and for a table with no live deletes.
     """
     arrow_scan = ArrowScan(
         scan.table_metadata,
@@ -222,13 +238,25 @@ def stream_batches(scan, tasks):
         scan.case_sensitive,
         scan.limit,
     )
-    batches = arrow_scan._record_batches_from_scan_tasks_and_deletes(tasks, {})
+
+    def batches():
+        for task in tasks:
+            positions = deletes(task) if deletes is not None else None
+            dropped = (
+                {task.file.file_path: [pyarrow.chunked_array([positions])]}
+                if positions is not None and len(positions)
+                else {}
+            )
+            yield from arrow_scan._record_batches_from_scan_tasks_and_deletes(
+                [task], dropped
+            )
+
     target_schema = schema_to_pyarrow(scan.projection())
     # The cast is what makes batches read from files with different physical
     # types (e.g. string vs large_string across dlt schema evolution) concat
     # into one chunk — DataScan.to_arrow_batch_reader wraps its batches exactly
     # the same way.
-    reader = pyarrow.RecordBatchReader.from_batches(target_schema, batches).cast(
+    reader = pyarrow.RecordBatchReader.from_batches(target_schema, batches()).cast(
         target_schema
     )
     yield from reader
@@ -253,7 +281,7 @@ def _single_referenced_path(delete_file) -> str | None:
 
     `referenced_data_file` (field 143) would say the same directly, but
     PyIceberg 0.12.0 does not decode it from a v2 manifest, and only v2 tables
-    are exempt at all.
+    are compacted at all.
     """
     lower = (delete_file.lower_bounds or {}).get(_DELETE_FILE_PATH_ID)
     upper = (delete_file.upper_bounds or {}).get(_DELETE_FILE_PATH_ID)
@@ -266,43 +294,107 @@ def _single_referenced_path(delete_file) -> str | None:
     return path if path.endswith(_DATA_FILE_SUFFIXES) else None
 
 
-def _aimed_at_live_data(table, live_deletes, live_paths) -> bool:
-    """Whether a live delete could name a live data file. Unknown is yes.
+def _key(io, path: str) -> str:
+    """The object a path names, for matching a position delete to its data file.
 
-    True for anything that isn't a position delete. A position delete names its
-    data files by path, so its targets come from its metadata when that pins
-    them to one file (`_single_referenced_path`), and otherwise from its
-    `file_path` column, which only parquet lets us read here. Streamed by batch,
-    so a large delete file costs no more than one batch.
+    Literal (`orphans.normalize_literal`), not `orphans.normalize`: the rewrite
+    applies a delete to whatever file this matches, and `normalize` reads the
+    path as a URL and cuts it at `?` or `#`, so two different files could
+    match. Schemes still fold (`s3://` and `s3a://` name one object).
+    `plan_deletes` refuses a table where a data file it deletes from has a path
+    the two readings disagree on.
     """
-    live = {orphans.normalize(table.io, path) for path in live_paths}
-    for delete_file in live_deletes:
-        if delete_file.content != DataFileContent.POSITION_DELETES:
-            return True
-        # Bounds skip nulls, so a null `file_path` (spec-invalid) is only seen
-        # by the read below, which blocks on it.
-        single = _single_referenced_path(delete_file)
-        if single is not None:
-            if orphans.normalize(table.io, single) in live:
-                return True
-            continue
-        if delete_file.file_format != FileFormat.PARQUET:
-            return True
-        with table.io.new_input(delete_file.file_path).open() as stream:
-            parquet = pq.ParquetFile(stream)
-            for batch in parquet.iter_batches(columns=["file_path"]):
-                for path in batch.column(0).unique().to_pylist():
-                    if path is None or orphans.normalize(table.io, path) in live:
-                        return True
-    return False
+    return orphans.normalize_literal(io, path)
 
 
-def delete_files_reason(table, snapshot) -> str | None:
-    """Why this snapshot's delete files make a rewrite unsafe, or None if they don't.
+class _Refused(Exception):
+    """Something about a table's deletes that makes a rewrite unsafe; the message says what."""
 
-    The rewrite reads data files without applying deletes, so any delete that
-    still applies comes back as a live row. Read from the manifests themselves,
-    because neither shortcut can be trusted with that:
+
+@dataclass
+class DeletePlan:
+    """The deletes in one snapshot: which the rewrite applies, which the swap drops.
+
+    `targets` maps each live data file (by `_key`) that a live position delete
+    names to the delete files naming it; the rewrite drops exactly those rows,
+    by path. `delete_files` is every live delete file in the snapshot, applied
+    or dead: the swap commits none of them, so a compacted table carries no
+    delete files.
+    """
+
+    targets: dict[str, list] = field(default_factory=dict)
+    delete_files: list = field(default_factory=list)
+
+
+def _named_live_keys(table, delete_file, live) -> set[str]:
+    """The live data files, by key, that a position-delete file names.
+
+    From its metadata when that pins it to one file
+    (`_single_referenced_path`), otherwise from its `file_path` column, which
+    only parquet lets us read here. Streamed by batch, so a large delete file
+    costs no more than one batch.
+    """
+    single = _single_referenced_path(delete_file)
+    if single is not None:
+        key = _key(table.io, single)
+        return {key} if key in live else set()
+    if delete_file.file_format != FileFormat.PARQUET:
+        raise _Refused(
+            f"has a {delete_file.file_format.name.lower()} position-delete file "
+            "this job cannot read"
+        )
+    named = set()
+    with table.io.new_input(delete_file.file_path).open() as stream:
+        parquet = pq.ParquetFile(stream)
+        for batch in parquet.iter_batches(columns=["file_path"]):
+            for path in batch.column(0).unique().to_pylist():
+                # Bounds skip nulls, so a null `file_path` (spec-invalid) is
+                # only seen here.
+                if path is None:
+                    raise _Refused("has a position delete that names no file")
+                key = _key(table.io, path)
+                if key in live:
+                    named.add(key)
+    return named
+
+
+def _disagreement(io, delete_entry, data_entry) -> str | None:
+    """Why the readers of this table would not all apply this delete to this file.
+
+    The spec applies a position delete to the data file at the path it names
+    only if the data file is not newer than the delete (sequence numbers) and
+    sits in the same partition, so Java and PyIceberg read it that way. DuckDB
+    applies it by path alone. Where they differ the table already reads
+    differently in different engines, and no rewrite can make them agree
+    without choosing one: that is not this job's choice, so it skips.
+    """
+    delete_file, data_file = delete_entry.data_file, data_entry.data_file
+    name = data_file.file_path.rsplit("/", 1)[-1]
+    if delete_entry.sequence_number is None or data_entry.sequence_number is None:
+        return f"a sequence number PyIceberg did not resolve ({name})"
+    if delete_entry.sequence_number < data_entry.sequence_number:
+        return (
+            f"a delete older than the file it names ({name}): DuckDB applies it, "
+            "the spec does not"
+        )
+    if (delete_file.spec_id, delete_file.partition) != (
+        data_file.spec_id,
+        data_file.partition,
+    ):
+        return (
+            f"a delete filed under another partition than the file it names "
+            f"({name}): DuckDB applies it, the spec does not"
+        )
+    if orphans.normalize(io, data_file.file_path) != _key(io, data_file.file_path):
+        return f"a data file path that readers resolve differently ({name})"
+    return None
+
+
+def plan_deletes(table, snapshot) -> DeletePlan | str:
+    """What this snapshot's delete files do to its rows, or why a rewrite must not try.
+
+    Read from the manifests themselves, because neither shortcut can be trusted
+    with that:
 
     - The snapshot summary's `total-delete-files` is optional. DuckDB's iceberg
       extension at 1.5.3/1.5.4 (the dbt path) never writes it, and later writers
@@ -317,78 +409,162 @@ def delete_files_reason(table, snapshot) -> str | None:
       table full of deletes plans with none.
 
     Any manifest not plainly DATA counts, as does a delete-typed entry inside a
-    DATA manifest, and removed entries are detected too (they then apply to
-    nothing, so they never block on their own).
+    DATA manifest. Removed entries are read too; they apply to nothing.
 
-    The one exemption is deletes that can no longer apply to anything: position
-    deletes none of which names a data file the snapshot still has. A position
-    delete applies to the data file at the path it names and to no other, for
-    the spec (which narrows it further by sequence number) and for DuckDB (which
-    applies it by path alone, so a file re-added at an old path brings its old
-    deletes back). So a delete aimed at no live path removes no row, whatever
-    the sequence numbers. That covers what a truncate or a replace carries
-    forward, and the deletes a copy-on-write rewrite leaves behind when it
-    replaces the files they named but not the rest of the table. Exempt only if
-    all of this holds: a format v2 table (the swap cannot commit v3, so
-    rewriting one just fails after the work), no equality deletes (they match
-    by value, not path, and PyIceberg's plan raises on them), every data entry
-    decoded (an entry whose status PyIceberg cannot read may be live), and every
-    live delete a position delete aimed at no live data path, judged from its
-    metadata where that pins it to one file and from its contents otherwise.
-    Anything else is a skip. The delete files are read only for a table that
-    passed the rest. A removed delete entry applies to nothing and is not read.
+    The rewrite applies position deletes itself, by path, and the swap then
+    drops every delete file (see `_DeleteEverything`). That is safe only where
+    every reader applies each delete the same way, so the plan is refused (a
+    reason string, reported `unsupported`) unless all of this holds:
 
-    The exempt delete files stay in the table: the swap carries every non-DATA
-    manifest forward, and PyIceberg 0.12.0 has no way to drop a delete file (its
-    snapshot producers write DATA manifests only). Dropping them would mean
-    writing a DELETES manifest and a snapshot by hand, inside the one commit
-    this job makes to customer data. The cost of keeping them is not storage
-    but growth: every DuckDB DELETE followed by a copy-on-write rewrite adds
-    delete files that nothing removes, every reader plans over them, and this
-    check reads the ones without equal bounds each night. They stay exempt
-    while no live file has their paths. Removing them needs an engine that can
-    rewrite position deletes, or a PyIceberg that can.
+    - a format v2 table: the swap cannot commit v3, so rewriting one just fails
+      after the work, and v1 has no deletes;
+    - no equality deletes, removed or not: they match by value, PyIceberg's
+      plan raises on them, and nothing FairTier runs writes them (DuckDB 2.0.1
+      writes position deletes only, one parquet file per data file it touches;
+      dlt and PyIceberg rewrite instead);
+    - every data entry decoded: an entry whose status PyIceberg cannot read may
+      be live, under a path a delete names;
+    - every live delete a position delete this job can read (parquet, or pinned
+      to one file by its bounds) that names no null path;
+    - every live data file such a delete names agrees with it: not newer than
+      the delete, and in its partition, so the spec applies it as DuckDB does
+      (`_disagreement`).
 
-    A manifest PyIceberg cannot parse at all is a reason too: nobody can say what
-    its deletes apply to, and it will be just as unreadable tomorrow.
+    A delete aimed at no live data file removes no row, whatever the sequence
+    numbers: that is what a truncate, a replace, or a copy-on-write rewrite of
+    the files it named (the dlt merge) leaves behind. It is dead, never read,
+    and dropped by the swap like the rest. A delete file is read only for a
+    table that passed the rest, and only when its bounds do not name its file.
 
-    Read errors deliberately propagate: `run_operation` records them as `failed`,
-    the run exits non-zero, and nothing has been written.
+    A manifest PyIceberg cannot parse at all is a reason too: nobody can say
+    what its deletes apply to, and it will be just as unreadable tomorrow.
+
+    Read errors deliberately propagate: `run_operation` records them as
+    `failed`, the run exits non-zero, and nothing has been written.
     """
-    reason = None
+    try:
+        return _plan_deletes(table, snapshot)
+    except _Refused as exc:
+        return str(exc)
+
+
+def _plan_deletes(table, snapshot) -> DeletePlan:
+    io = table.io
+    seen = None
+    equality = undecoded = False
     live_deletes = []
-    live_paths = set()
-    exemptable = table.metadata.format_version == 2
-    for manifest in snapshot.manifests(io=table.io):
+    live: dict[str, object] = {}
+    for manifest in snapshot.manifests(io=io):
         name = manifest.manifest_path.rsplit("/", 1)[-1]
         is_delete_manifest = manifest.content != ManifestContent.DATA
         if is_delete_manifest:
-            reason = reason or f"manifest {name}"
+            seen = seen or f"manifest {name}"
         try:
-            entries = orphans.manifest_entries(manifest, table.io)
+            entries = orphans.manifest_entries(manifest, io)
         except orphans.UndecodableManifest as exc:
-            return f"has a {manifest.content.name.lower()} manifest nobody can check: {exc}"
+            raise _Refused(
+                f"has a {manifest.content.name.lower()} manifest nobody can check: {exc}"
+            ) from exc
         for entry in entries:
             content = entry.data_file.content
             if is_delete_manifest or content != DataFileContent.DATA:
-                reason = reason or f"entry in {name}"
-                exemptable = exemptable and content != DataFileContent.EQUALITY_DELETES
+                seen = seen or f"entry in {name}"
+                equality = equality or content == DataFileContent.EQUALITY_DELETES
                 if entry.status != ManifestEntryStatus.DELETED:
-                    live_deletes.append(entry.data_file)
+                    live_deletes.append(entry)
             elif not isinstance(entry.status, ManifestEntryStatus):
-                exemptable = False
+                undecoded = True
             elif entry.status != ManifestEntryStatus.DELETED:
-                live_paths.add(entry.data_file.file_path)
-    if reason is None:
-        return None
-    if exemptable and not _aimed_at_live_data(table, live_deletes, live_paths):
+                live[_key(io, entry.data_file.file_path)] = entry
+    if seen is None:
+        return DeletePlan()
+    what = f"has delete files (merge-on-read writes, {seen})"
+    if table.metadata.format_version != 2:
+        raise _Refused(
+            f"{what} on a format v{table.metadata.format_version} table, which the "
+            "swap cannot commit"
+        )
+    if equality:
+        raise _Refused(f"{what}, among them equality deletes, which match by value")
+    if undecoded:
+        raise _Refused(f"{what} and data entries PyIceberg cannot decode")
+
+    plan = DeletePlan(delete_files=[entry.data_file for entry in live_deletes])
+    for entry in live_deletes:
+        delete_file = entry.data_file
+        if delete_file.content != DataFileContent.POSITION_DELETES:
+            raise _Refused(
+                f"{what}: a {delete_file.content.name.lower()} entry where a delete "
+                "belongs"
+            )
+        for key in _named_live_keys(table, delete_file, live):
+            why = _disagreement(io, entry, live[key])
+            if why:
+                raise _Refused(f"{what} that readers disagree on: {why}")
+            plan.targets.setdefault(key, []).append(delete_file)
+    if plan.delete_files and not plan.targets:
         log.info(
             "%s: %d delete file(s) aim at no live data file, so cannot apply",
             ".".join(table.name()),
-            len(live_deletes),
+            len(plan.delete_files),
         )
-        return None
-    return f"has delete files (merge-on-read writes, {reason})"
+    return plan
+
+
+def delete_files_reason(table, snapshot) -> str | None:
+    """Why a rewrite that ignored this snapshot's deletes would change its rows, or None.
+
+    Compaction asks `plan_deletes` and applies the deletes; this is the older
+    question, which images 0.11.0-0.14.x skipped a table on.
+    `scripts/detect_delete_exposure.py` repeats it for boxes still on those
+    images, and `tests/test_detect.py` holds the two to the same answers.
+    """
+    plan = plan_deletes(table, snapshot)
+    if isinstance(plan, str):
+        return plan
+    if plan.targets:
+        return (
+            f"has delete files that apply to {len(plan.targets)} live data file(s) "
+            "(merge-on-read writes)"
+        )
+    return None
+
+
+def _deleted_positions(table, task, deletes) -> pyarrow.Array:
+    """The distinct row positions of this data file that these delete files remove.
+
+    Read from each delete file's `file_path` and `pos` columns, keeping the
+    rows that name this file (by `_key`), streamed by batch. Only positions
+    inside the file count: one past its end removes nothing in any reader.
+    """
+    key = _key(table.io, task.file.file_path)
+    chunks = []
+    for delete_file in deletes:
+        with table.io.new_input(delete_file.file_path).open() as stream:
+            parquet = pq.ParquetFile(stream)
+            for batch in parquet.iter_batches(columns=["file_path", "pos"]):
+                paths = batch.column(0)
+                mine = [
+                    path
+                    for path in paths.unique().to_pylist()
+                    if path is not None and _key(table.io, path) == key
+                ]
+                if not mine:
+                    continue
+                chunks.append(
+                    pc.filter(
+                        batch.column(1),
+                        pc.is_in(paths, value_set=pyarrow.array(mine, paths.type)),
+                    ).cast(pyarrow.int64())
+                )
+    if not chunks:
+        return pyarrow.array([], pyarrow.int64())
+    positions = pc.unique(pyarrow.concat_arrays(chunks))
+    inside = pc.and_(
+        pc.greater_equal(positions, 0),
+        pc.less(positions, task.file.record_count),
+    )
+    return pc.filter(positions, inside)
 
 
 def unrewritable_manifest_reason(table, snapshot) -> str | None:
@@ -566,6 +742,53 @@ def _small_files_saved(groups, cfg: Config) -> int:
     return saved
 
 
+class _DeleteEverything(_DeleteFiles):
+    """`delete(ALWAYS_TRUE)` that takes the table's delete files with its data files.
+
+    PyIceberg's own carries every non-DATA manifest forward, which is right for
+    a delete that leaves rows behind and wrong for the swap: once every data
+    file is gone, no delete has anything left to name. So the snapshot it
+    commits lists DATA manifests only. A file a snapshot's manifest list does
+    not reach is not in that snapshot; that is all removing one is in the
+    spec. (Java also writes the removed delete files as DELETED entries, for
+    changelog readers; PyIceberg 0.12.0 cannot write a DELETES manifest, and
+    nothing on a workspace reads a changelog.) The summary counts them as
+    removed, so `total-delete-files` comes out right where the parent's was.
+
+    Safe because of what surrounds it, not by itself: the rewrite applied
+    every delete that applies (plan_deletes), and the commit asserts the
+    branch is still at the snapshot the rewrite read, so the deletes this
+    drops are exactly those it applied, and dead ones. A delete committed in
+    between loses the race for us.
+    """
+
+    _dropped_deletes: tuple = ()
+
+    def _existing_manifests(self) -> list:
+        kept = []
+        dropped = []
+        for manifest in super()._existing_manifests():
+            if manifest.content == ManifestContent.DATA:
+                kept.append(manifest)
+            else:
+                dropped += [
+                    entry.data_file
+                    for entry in manifest.fetch_manifest_entry(
+                        io=self._io, discard_deleted=True
+                    )
+                ]
+        self._dropped_deletes = tuple(dropped)
+        return kept
+
+    def _summary(self, snapshot_properties: dict[str, str] = EMPTY_DICT) -> Summary:
+        removed = self._deleted_data_files
+        self._deleted_data_files = removed | set(self._dropped_deletes)
+        try:
+            return super()._summary(snapshot_properties)
+        finally:
+            self._deleted_data_files = removed
+
+
 def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
     """Commit the rewrite; retry a catalog that is merely unavailable.
 
@@ -588,7 +811,8 @@ def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
       retries). PyIceberg's own retry would rebase instead of yielding, so it
       is switched off — see `_without_inner_retry`.
     - **It does not re-aim the swap at a table that moved.** The swap is
-      `delete(ALWAYS_TRUE) + append(our files)`, which is only safe against the
+      `delete(ALWAYS_TRUE) + append(our files)`, dropping every delete file
+      with the data (`_DeleteEverything`), which is only safe against the
       snapshot it was planned on. Refreshing onto a snapshot a *concurrent*
       writer produced would make that delete succeed — and silently drop their
       rows. So a refresh that finds an unfamiliar snapshot ends the attempt as
@@ -603,7 +827,12 @@ def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
         _without_inner_retry(table)
         try:
             with table.transaction() as tx:
-                tx.delete(delete_filter=AlwaysTrue())
+                # What `tx.delete(AlwaysTrue())` does, short of a rewrite it
+                # never needs (every file matches), plus the delete files.
+                with _DeleteEverything(
+                    operation=Operation.DELETE, transaction=tx, io=tx._table.io
+                ) as delete:
+                    delete.delete_by_predicate(AlwaysTrue())
                 with tx._append_snapshot_producer(_COMPACTED) as append_files:
                     for data_file in data_files:
                         append_files.append_data_file(data_file)
@@ -658,97 +887,17 @@ def commit_swap(table, data_files, base_snapshot_id: int, cfg: Config) -> int:
     raise last
 
 
-def compact_table(table, s3_io, cfg: Config) -> Outcome:
-    """Compact one table if it needs it; returns a structured outcome.
-
-    The span wrapper lives out here so that *every* return path below — each
-    gate, each skip — lands its `iceberg.outcome` on the span without the body
-    having to remember to.
-    """
-    with tracer.start_as_current_span(
-        "iceberg.compact", attributes={"iceberg.table": ".".join(table.name())}
-    ) as span:
-        outcome = _compact_table(span, table, s3_io, cfg)
-        span.set_attribute("iceberg.outcome", outcome.kind)
-        return outcome
-
-
-def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
-    snapshot = table.current_snapshot()
-    if snapshot is None:
-        return Outcome("empty", "empty (no snapshot)")
-
-    table.io = s3_io
-
-    # Merge-on-read delete files (DuckFlight UPDATE/DELETE/MERGE) make a naive
-    # COW rewrite unsafe: stream_batches reads the data files without them, so
-    # every deleted row comes back. Skip and say so.
-    with tracer.start_as_current_span("iceberg.compact.check_deletes"):
-        reason = delete_files_reason(table, snapshot)
-    if reason:
-        return Outcome(
-            "unsupported",
-            f"SKIPPED: {reason} — compaction not supported yet, table left untouched",
-        )
-
-    # One scan object for both the plan and the read below — planning twice
-    # would re-fetch the manifests for nothing.
-    with tracer.start_as_current_span("iceberg.compact.plan"):
-        scan = table.scan()
-        tasks = list(scan.plan_files())
-
-    sizes = [task.file.file_size_in_bytes for task in tasks]
+def _small_file_gates(
+    span: Span, table, snapshot, tasks, sizes, cfg: Config, carrying: str
+) -> Outcome | None:
+    """Whether the small files alone are worth a rewrite tonight; None if they are."""
     total = sum(sizes)
     small = sum(1 for s in sizes if s < cfg.small_file_max_bytes)
     small_bytes = sum(s for s in sizes if s < cfg.small_file_max_bytes)
-
-    # The shape of the table as the gates below see it — recorded whether or
-    # not a rewrite follows, so a table that never gets compacted still shows
-    # *why* in the trace.
-    span.set_attributes(
-        {
-            "iceberg.compaction.input.files": len(sizes),
-            "iceberg.compaction.input.bytes": total,
-            "iceberg.compaction.small.files": small,
-            "iceberg.compaction.small.bytes": small_bytes,
-        }
-    )
-
-    # Can the swap even commit? Asked of every table, and asked *before* the
-    # size gates below rather than after them.
-    #
-    # Whether PyIceberg can decode a table's manifests is a property of the
-    # table — of which engine wrote it — not of how many small files it happens
-    # to be carrying tonight. Behind the gates the question was only ever put
-    # to tables that were already compaction candidates, so `unsupported`
-    # quietly meant "un-compactable AND currently a candidate", and tuning a
-    # gate moved a signal that has nothing to do with tuning. It did: lowering
-    # SMALL_FILE_MAX_BYTES 32 MiB -> 8 MiB on 2026-08-27 took one workspace's
-    # iceberg_maintenance_tables_unsupported from 2 to 0 without repairing
-    # anything, because its two affected tables (~8.5 MiB/file)
-    # stopped clearing min_input_files and returned "healthy" one gate earlier.
-    # BoxIcebergTablesUnsupported would have resolved on a box where the
-    # interop bug was untouched — the same "a skipped table counts as a clean
-    # run" silence that RunSummary.unsupported exists to end.
-    #
-    # It costs a manifest-entry read on every table, on top of the ones
-    # delete_files_reason and plan_files above already did: this re-reads the
-    # same avro for the entry-header halves the plan discards. The file counts ride along in the message because they are what
-    # says whether this table is merely un-compactable or actively rotting.
-    with tracer.start_as_current_span("iceberg.compact.check_manifests"):
-        reason = unrewritable_manifest_reason(table, snapshot)
-    if reason:
-        return Outcome(
-            "unsupported",
-            f"SKIPPED: {reason} — written by another engine, so a rewrite would "
-            f"fail at commit ({len(sizes)} files, {small} small, "
-            f"{total / MIB:.1f} MiB); snapshot expiry still runs",
-        )
-
     if small < cfg.min_input_files:
         return Outcome(
             "healthy",
-            f"healthy ({len(sizes)} files, {small} small, {total / MIB:.1f} MiB)",
+            f"healthy ({len(sizes)} files, {small} small, {total / MIB:.1f} MiB{carrying})",
         )
 
     # Many small files are not a problem a rewrite can always solve: a table with
@@ -771,7 +920,7 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
         return Outcome(
             "healthy",
             f"healthy ({len(sizes)} files, {small} small, {total / MIB:.1f} MiB, in "
-            f"{len(groups)} partition(s); a rewrite would save {saved} at most)",
+            f"{len(groups)} partition(s); a rewrite would save {saved} at most{carrying})",
         )
 
     # Write-amplification gate (NOT a memory gate — the rewrite below is O(1) in
@@ -787,8 +936,118 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
             "skipped",
             f"skipped: {small} small files are only {fraction:.0%} of {total / MIB:.1f} MiB "
             f"(< {cfg.rewrite_min_small_fraction:.0%}) — not worth a whole-table rewrite; "
-            "waiting on per-file bin-packing",
+            f"waiting on per-file bin-packing{carrying}",
         )
+
+    return None
+
+
+def compact_table(table, s3_io, cfg: Config) -> Outcome:
+    """Compact one table if it needs it; returns a structured outcome.
+
+    The span wrapper lives out here so that *every* return path below — each
+    gate, each skip — lands its `iceberg.outcome` on the span without the body
+    having to remember to.
+    """
+    with tracer.start_as_current_span(
+        "iceberg.compact", attributes={"iceberg.table": ".".join(table.name())}
+    ) as span:
+        outcome = _compact_table(span, table, s3_io, cfg)
+        span.set_attribute("iceberg.outcome", outcome.kind)
+        return outcome
+
+
+def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
+    snapshot = table.current_snapshot()
+    if snapshot is None:
+        return Outcome("empty", "empty (no snapshot)")
+
+    table.io = s3_io
+
+    # Merge-on-read delete files (DuckDB DELETE/UPDATE/MERGE, dbt's
+    # delete+insert and merge models): the rewrite applies them itself, by
+    # path, and the swap drops them. Where that cannot be done the same way
+    # every reader would, skip and say so.
+    with tracer.start_as_current_span("iceberg.compact.check_deletes"):
+        plan = plan_deletes(table, snapshot)
+    if isinstance(plan, str):
+        return Outcome(
+            "unsupported",
+            f"SKIPPED: {plan} — table left untouched",
+        )
+
+    # One scan object for both the plan and the read below — planning twice
+    # would re-fetch the manifests for nothing.
+    with tracer.start_as_current_span("iceberg.compact.plan"):
+        scan = table.scan()
+        tasks = list(scan.plan_files())
+
+    sizes = [task.file.file_size_in_bytes for task in tasks]
+    total = sum(sizes)
+    small = sum(1 for s in sizes if s < cfg.small_file_max_bytes)
+    small_bytes = sum(s for s in sizes if s < cfg.small_file_max_bytes)
+
+    # The shape of the table as the gates below see it — recorded whether or
+    # not a rewrite follows, so a table that never gets compacted still shows
+    # *why* in the trace.
+    span.set_attributes(
+        {
+            "iceberg.compaction.input.files": len(sizes),
+            "iceberg.compaction.input.bytes": total,
+            "iceberg.compaction.small.files": small,
+            "iceberg.compaction.small.bytes": small_bytes,
+            "iceberg.compaction.delete.files": len(plan.delete_files),
+            "iceberg.compaction.delete.targets": len(plan.targets),
+        }
+    )
+    deletes = len(plan.delete_files)
+    # Said in every "healthy" line, so a table carrying deletes below the
+    # threshold says so rather than looking clean.
+    carrying = f", {deletes} delete file(s)" if deletes else ""
+
+    # Can the swap even commit? Asked of every table, and asked *before* the
+    # size gates below rather than after them.
+    #
+    # Whether PyIceberg can decode a table's manifests is a property of the
+    # table — of which engine wrote it — not of how many small files it happens
+    # to be carrying tonight. Behind the gates the question was only ever put
+    # to tables that were already compaction candidates, so `unsupported`
+    # quietly meant "un-compactable AND currently a candidate", and tuning a
+    # gate moved a signal that has nothing to do with tuning. It did: lowering
+    # SMALL_FILE_MAX_BYTES 32 MiB -> 8 MiB on 2026-08-27 took one workspace's
+    # iceberg_maintenance_tables_unsupported from 2 to 0 without repairing
+    # anything, because its two affected tables (~8.5 MiB/file)
+    # stopped clearing min_input_files and returned "healthy" one gate earlier.
+    # BoxIcebergTablesUnsupported would have resolved on a box where the
+    # interop bug was untouched — the same "a skipped table counts as a clean
+    # run" silence that RunSummary.unsupported exists to end.
+    #
+    # It costs a manifest-entry read on every table, on top of the ones
+    # plan_deletes and plan_files above already did: this re-reads the same
+    # avro for the entry-header halves the plan discards. The file counts ride
+    # along in the message because they are what says whether this table is
+    # merely un-compactable or actively rotting.
+    with tracer.start_as_current_span("iceberg.compact.check_manifests"):
+        reason = unrewritable_manifest_reason(table, snapshot)
+    if reason:
+        return Outcome(
+            "unsupported",
+            f"SKIPPED: {reason} — written by another engine, so a rewrite would "
+            f"fail at commit ({len(sizes)} files, {small} small, "
+            f"{total / MIB:.1f} MiB); snapshot expiry still runs",
+        )
+
+    # Delete files are a cost every reader pays on every query, and they only
+    # grow: each DELETE adds one per data file it touches. So a table carrying
+    # MIN_DELETE_FILES of them is rewritten whatever the small-file gates
+    # below would say, the write-amplification one included (a big table that
+    # takes a daily merge would otherwise never be compacted at all).
+    deletes_due = deletes >= max(cfg.min_delete_files, 1)
+    span.set_attribute("iceberg.compaction.delete.due", deletes_due)
+    if not deletes_due:
+        outcome = _small_file_gates(span, table, snapshot, tasks, sizes, cfg, carrying)
+        if outcome is not None:
+            return outcome
 
     # Streamed, atomic rewrite — peak memory is O(1) in table size (bounded by
     # cfg.rewrite_chunk_bytes, constant), no whole-table buffer, no size cap.
@@ -825,9 +1084,26 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
     # memory = one chunk. A crash/OOM here leaves the table *completely
     # untouched* — nothing is committed; only orphan parquet lands in storage
     # (swept by the orphan-file follow-up).
+    groups = _by_partition(table, tasks)
     write_uuid = uuid.uuid4()
     counter = itertools.count(0)
     data_files = []
+    # The rows the rewrite must come out with, from the manifests and the
+    # delete files alone: every data file's record count less the distinct
+    # positions deleted from it. Checked against what was actually read and
+    # written before anything is committed, so a delete the reader failed to
+    # apply (or applied twice) costs orphan parquet, never rows.
+    expected_rows = 0
+    read_rows = 0
+
+    def _deleted_from(task):
+        nonlocal expected_rows
+        positions = None
+        if deletes_of := plan.targets.get(_key(table.io, task.file.file_path)):
+            positions = _deleted_positions(table, task, deletes_of)
+        expected_rows += task.file.record_count - (len(positions) if positions else 0)
+        return positions
+
     pending = []
     pending_bytes = 0
     # Written since the last progress report. Partitions are flushed one by one,
@@ -842,11 +1118,12 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
     # events inside it are what turns "killed mid-rewrite" into "killed after
     # chunk 7 of a 12 GiB table".
     log.info(
-        "%s: rewriting %d files (%.1f MiB, %d small) in ~%d MiB chunks",
+        "%s: rewriting %d files (%.1f MiB, %d small, %d delete file(s)) in ~%d MiB chunks",
         ".".join(table.name()),
         len(sizes),
         total / MIB,
         small,
+        deletes,
         cfg.rewrite_chunk_bytes // MIB,
     )
     with tracer.start_as_current_span(
@@ -902,7 +1179,8 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
         # inside a partition costs a file, and the files of one partition are
         # spread over the whole scan.
         for group in groups:
-            for batch in stream_batches(scan, group):
+            for batch in stream_batches(scan, group, _deleted_from):
+                read_rows += batch.num_rows
                 pending.append(batch)
                 pending_bytes += batch.nbytes
                 if pending_bytes >= cfg.rewrite_chunk_bytes:
@@ -916,6 +1194,16 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
                 "iceberg.compaction.output.files": len(data_files),
                 "iceberg.compaction.output.bytes": written_bytes,
             }
+        )
+
+    written_rows = sum(data_file.record_count for data_file in data_files)
+    if not read_rows == written_rows == expected_rows:
+        # Raised, not skipped: a reader that disagrees with the table's own
+        # metadata about what it holds is a fault to look at, and `failed`
+        # pages where `skipped` would not. Nothing is committed.
+        raise RuntimeError(
+            f"rewrite read {read_rows} rows and wrote {written_rows}, but the "
+            f"manifests and delete files say {expected_rows} — not committed"
         )
 
     if not data_files:
@@ -950,10 +1238,16 @@ def _compact_table(span: Span, table, s3_io, cfg: Config) -> Outcome:
     telemetry.files_written.add(len(data_files))
     telemetry.bytes_rewritten.add(total)
 
+    applied = (
+        f", applying and dropping {deletes} delete file(s)"
+        f" ({len(plan.targets)} data file(s) deleted from)"
+        if deletes
+        else ""
+    )
     return Outcome(
         "compacted",
         f"compacted {len(sizes)} files ({small} small, {total / MIB:.1f} MiB) into "
-        f"{len(data_files)} file(s) via a streamed rewrite",
+        f"{len(data_files)} file(s) via a streamed rewrite{applied}",
         files_in=len(sizes),
         files_out=len(data_files),
         bytes_in=total,
@@ -1330,8 +1624,8 @@ def write_textfile(path: str, summary: RunSummary, cfg: Config) -> None:
         "# TYPE iceberg_maintenance_tables_scanned gauge\n"
         f"iceberg_maintenance_tables_scanned {summary.tables}\n"
         "# HELP iceberg_maintenance_tables_unsupported Tables the last clean run "
-        "could not compact at all (delete files that may still apply, or "
-        "manifests PyIceberg cannot decode). Snapshot expiry still runs on them.\n"
+        "could not compact at all (delete files its readers would not all apply "
+        "alike, or manifests PyIceberg cannot decode). Snapshot expiry still runs on them.\n"
         "# TYPE iceberg_maintenance_tables_unsupported gauge\n"
         f"iceberg_maintenance_tables_unsupported {summary.unsupported}\n"
         "# HELP iceberg_maintenance_orphan_files Files under the warehouse's "
