@@ -32,7 +32,6 @@ from pyiceberg.manifest import (
 from pyiceberg.typedef import Record
 
 from iceberg_maintenance.maintenance import (
-    commit_swap,
     delete_files_reason,
     stream_batches,
 )
@@ -91,7 +90,13 @@ def _old_image_rewrite(tbl, cfg):
             counter=count(0),
         )
     )
-    commit_swap(tbl, data_files, tbl.current_snapshot().snapshot_id, cfg())
+    # Its swap, which carried the delete manifests forward: the current one
+    # drops them, and with them the footprint this script looks for.
+    with tbl.transaction() as tx:
+        tx.delete(delete_filter=AlwaysTrue())
+        with tx._append_snapshot_producer({}) as append_files:
+            for data_file in data_files:
+                append_files.append_data_file(data_file)
     tbl.refresh()
     _logged_as_lakekeeper_does(tbl)
 

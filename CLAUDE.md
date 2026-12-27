@@ -33,8 +33,10 @@ zero errors before committing.
 
 [uv](https://github.com/astral-sh/uv); the lockfile (`uv.lock`) is committed.
 `pyiceberg` is pinned **exactly** to `0.12.0` — do not loosen it. The
-compaction rewrite depends on a PyIceberg-internal helper
-(`_dataframe_to_data_files`), which is only safe because the version is frozen.
+compaction rewrite depends on PyIceberg-internal helpers
+(`_dataframe_to_data_files`, `ArrowScan._record_batches_from_scan_tasks_and_deletes`,
+and `_DeleteFiles`, which `_DeleteEverything` subclasses), which is only safe
+because the version is frozen.
 0.12.0 added a public streaming `Transaction.overwrite`, and it is **not** a
 replacement: it writes the parquet inside the transaction, which would fuse the
 rewrite to the commit and undo `commit_swap`'s retry. The long note in
@@ -116,8 +118,8 @@ by the API, so change both together.
   That OOM-killed the 1Gi nightly job on 2026-07-31; `stream_batches` and
   `tests/test_compaction.py::test_stream_batches_reads_one_file_at_a_time`
   exist to keep it out. "OOM is a bug, not a small box."
-- **Atomic swap.** The old-files delete and new-files append commit in a single
-  transaction; a crash before commit leaves the table completely untouched
+- **Atomic swap.** The old-files delete (data and delete files) and new-files
+  append commit in a single transaction; a crash before commit leaves the table completely untouched
   (only orphan parquet in storage, which the sweep below reclaims).
 - **The sweep refuses before it deletes.** `orphans.py` is the only code here
   that removes files, so every ambiguity resolves to *keep*: it subtracts a
@@ -165,34 +167,56 @@ by the API, so change both together.
   `_LOST_RACE` types must stay classified as `conflict`, never `failed`: contention is
   normal and must not page. On a state-unknown 5xx it re-reads the table
   before believing the commit failed.
-- **Safe skips, checked before any write.** Tables with delete files
-  (merge-on-read, decided by `delete_files_reason` from the manifests' own
-  content, never from the summary's `total-delete-files` or PyIceberg's
-  `task.delete_files`, both of which miss real deletes;
-  `test_unmatched_delete_files_are_skipped`. Only dead deletes are exempt: v2,
-  no equality deletes, every data entry decoded, and no live position delete
-  naming a live data file, whatever the sequence numbers. A position delete
-  applies by path (DuckDB applies it by path alone), so one aimed at no live
-  path removes nothing: that is what a truncate, a replace, or a copy-on-write
-  rewrite of the files it named (the dlt merge) leaves behind
-  (`test_deletes_a_rewrite_left_behind_do_not_block_and_rows_survive`). Its
-  targets come from equal `file_path` bounds that end in a data file's name
-  (DuckDB 2.0 writes them so; a truncated bound doesn't), else from the file.
-  The dead delete files stay in the table (PyIceberg cannot drop one). Never
-  bring the sequence clause back: it blocked every merged table forever. And
-  `scripts/detect_delete_exposure.py` repeats the rule; `tests/test_detect.py`
-  holds the two to the same answers. A read error stays `failed`, never a
-  skip; a manifest that reads but that PyIceberg cannot parse,
-  `UndecodableManifest`, is a skip here and a refusal in the sweep) and tables whose manifest entries
-  PyIceberg mis-decodes (DuckDB's Iceberg writer — `status` holds the snapshot id, `sequence_number`
-  is null, so the swap's delete manifest is rejected at commit) are skipped for
-  compaction but still get (metadata-only) snapshot expiry. Both gates run
-  *before* the rewrite: a skip discovered at commit time costs a full
-  table rewrite into orphan parquet, every night, forever. The manifest gate
-  also runs *before the size gates*, so `unsupported` counts a property of the
-  table rather than of tonight's thresholds — behind them, lowering
-  `SMALL_FILE_MAX_BYTES` silently took a box's count 2 → 0 with nothing fixed
-  (`test_unrewritable_manifest_is_reported_even_when_not_a_candidate`).
+- **Deletes are applied by us, by path, and checked by count.** The rewrite
+  never uses PyIceberg's delete matching (`task.delete_files`), which misses
+  real deletes: `plan_deletes` reads every manifest entry (DELETED ones too)
+  and maps each live position delete to the live data files it names (equal
+  `file_path` bounds that end in a data file's name, as DuckDB 2.0 writes
+  them, else the file's `file_path` column), `stream_batches` drops those
+  positions, and the rewrite must read and write exactly the rows the
+  manifests say survive (record counts less distinct in-range positions) or
+  it raises before the commit
+  (`test_a_reader_that_misses_a_delete_commits_nothing`). A delete is applied
+  only where it spells the data file's `file_path` exactly (as the spec, Java
+  and PyIceberg match); `_key` (`normalize_literal`, never `normalize`, which
+  cuts at `?`/`#`) folds schemes and slashes only to *notice* a delete that
+  reaches a file, which is then a refusal
+  (`test_a_delete_that_spells_a_live_path_differently_is_not_applied`). The
+  scan must have planned every live data file of the manifests, since the swap
+  removes them all (`test_a_scan_that_misses_a_live_file_rewrites_nothing`). The swap's `_DeleteEverything`
+  leaves every DELETES manifest out, so a compacted table has no delete files;
+  that is safe only because the commit asserts the snapshot the rewrite read
+  (`test_a_delete_committed_during_the_rewrite_survives`). A table with at
+  least `MIN_DELETE_FILES` is due whatever the small-file gates say.
+- **Safe skips, checked before any write.** `plan_deletes` refuses (a reason
+  string, `unsupported`) unless the table is v2 (the swap cannot commit v3),
+  has no equality deletes (nothing on a workspace writes them; they match by
+  value), every data entry decoded, every live delete is a position delete
+  this job can read, and every live data file a delete names agrees with it
+  under the spec: not newer than the delete and in its partition. DuckDB
+  applies a position delete by path alone; where the spec would not, engines
+  already disagree and the job does not pick
+  (`test_unmatched_delete_files_are_skipped`,
+  `test_a_live_path_named_by_an_old_delete_still_blocks`). A delete aimed at no
+  live data file is dead (truncate, replace, the dlt merge's copy-on-write),
+  whatever the sequence numbers: never read, dropped by the swap
+  (`test_deletes_a_rewrite_left_behind_do_not_block_and_rows_survive`). Never
+  bring a sequence-number clause back for dead deletes: it blocked every
+  merged table forever. `delete_files_reason` keeps the 0.13-0.14 question
+  ("does a live delete apply?") for `scripts/detect_delete_exposure.py`, which
+  repeats it; `tests/test_detect.py` holds the two to the same answers. A read
+  error stays `failed`, never a skip; a manifest that reads but that PyIceberg
+  cannot parse, `UndecodableManifest`, is a skip here and a refusal in the
+  sweep. Tables whose manifest entries PyIceberg mis-decodes (DuckDB 1.x's
+  Iceberg writer — `status` holds the snapshot id, `sequence_number` is null,
+  so the swap's delete manifest is rejected at commit; DuckDB 2.0.1's decode
+  fine) are skipped for compaction but still get (metadata-only) snapshot
+  expiry. Both gates run *before* the rewrite: a skip discovered at commit time
+  costs a full table rewrite into orphan parquet, every night, forever. The
+  manifest gate also runs *before the size gates*, so `unsupported` counts a
+  property of the table rather than of tonight's thresholds — behind them,
+  lowering `SMALL_FILE_MAX_BYTES` silently took a box's count 2 → 0 with
+  nothing fixed (`test_unrewritable_manifest_is_reported_even_when_not_a_candidate`).
 - **Direct S3 IO.** `table.io` is replaced with a direct-credential
   `PyArrowFileIO` after `load_table()` to sidestep Lakekeeper's forced
   `S3V4RestSigner` (a known PyIceberg async-s3fs bug). `table.refresh()` puts

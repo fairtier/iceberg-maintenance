@@ -69,6 +69,7 @@ class Config:
     # --- Compaction knobs ---
     small_file_max_bytes: int
     min_input_files: int
+    min_delete_files: int
     rewrite_min_small_fraction: float
     rewrite_chunk_bytes: int
     commit_max_attempts: int
@@ -138,6 +139,14 @@ def load_config() -> Config:
         # closes files on an on-disk size rather than an in-memory one.
         small_file_max_bytes=int(os.environ.get("SMALL_FILE_MAX_BYTES", str(8 * MIB))),
         min_input_files=int(os.environ.get("MIN_INPUT_FILES", "8")),
+        # A table carrying this many delete files is rewritten (deletes
+        # applied, delete files dropped) whatever the small-file gates say. Not
+        # 1: the rewrite is whole-table, so a big table that takes a daily
+        # DuckDB merge would be rewritten every night for one delete file.
+        # DuckDB writes one delete file per data file a statement touches, so
+        # this bounds what readers plan over, at the cost of a week or so of
+        # merge-on-read on a table merged once a day.
+        min_delete_files=int(os.environ.get("MIN_DELETE_FILES", "8")),
         rewrite_min_small_fraction=float(
             os.environ.get("REWRITE_MIN_SMALL_FRACTION", "0.3")
         ),

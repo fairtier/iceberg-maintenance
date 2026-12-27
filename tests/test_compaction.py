@@ -866,8 +866,8 @@ def test_deletes_a_rewrite_left_behind_do_not_block_and_rows_survive(
     table.refresh()
     assert _checksum(table) == expected
     assert not set(_data_files(table)) & set(paths)
-    # Left in place, still naming nothing: the next night is exempt again.
-    assert delete_files_reason(table, table.current_snapshot()) is None
+    # Dead, and dropped with the rest by the swap.
+    assert _delete_files(table) == []
 
 
 def test_bounds_decide_without_reading_the_delete_file(table, cfg):
@@ -917,27 +917,232 @@ def test_equal_bounds_that_may_be_truncated_are_not_trusted(table, monkeypatch):
     assert read, "a bound that may be truncated decided without reading the file"
 
 
-def test_bounds_on_a_live_path_block(table, cfg):
+def _delete_files(tbl) -> list[str]:
+    """Every live delete file of the current snapshot, read from its manifests."""
+    return [
+        entry.data_file.file_path
+        for manifest in tbl.current_snapshot().manifests(tbl.io)
+        for entry in manifest.fetch_manifest_entry(tbl.io, discard_deleted=True)
+        if manifest.content != ManifestContent.DATA
+        or entry.data_file.content != DataFileContent.DATA
+    ]
+
+
+def _assert_deletes_applied_and_dropped(tbl, cfg, expected, **overrides):
+    """Compaction applies the live deletes, rows as `expected`, and leaves none."""
+    assert _checksum(tbl) == expected
+    assert _delete_files(tbl)
+
+    outcome = compact_table(tbl, tbl.io, cfg(**overrides))
+
+    assert outcome.kind == "compacted", outcome
+    assert "applying and dropping" in outcome.message, outcome
+    tbl.refresh()
+    assert _checksum(tbl) == expected
+    assert _delete_files(tbl) == []
+    assert delete_files_reason(tbl, tbl.current_snapshot()) is None
+    assert maintenance._just_compacted(tbl.current_snapshot())
+    return outcome
+
+
+@pytest.mark.parametrize(
+    "bounds", [pytest.param(True, id="from-bounds"), pytest.param(False, id="read")]
+)
+def test_live_deletes_are_applied_and_dropped(table, cfg, bounds):
+    """DuckDB 2.0.1's DELETE on live files: the rewrite drops the rows they name.
+
+    The expectation comes from the raw parquet, positions dropped by hand, so it
+    is no Iceberg reader's opinion of the deletes.
+    """
     paths = _data_files(table)
-    _duckdb_deletes(table, paths[:2])
-    rewrite_files(table, paths[:1])
+    touched = [paths[f] for f in (0, 5, 11)]
+    _duckdb_deletes(table, touched, bounds=bounds)
 
-    _assert_left_untouched(table, cfg)
+    _assert_deletes_applied_and_dropped(
+        table, cfg, _expected_after_deletes(paths, touched)
+    )
 
 
-def test_a_delete_file_naming_one_rewritten_and_one_live_file_blocks(table, cfg):
-    """Unequal bounds say nothing, so the file is read: one live target is enough."""
+def test_overlapping_deletes_remove_each_row_once(table, cfg):
+    """Two delete files naming the same positions: DuckDB DELETE, then UPDATE."""
     paths = _data_files(table)
     commit_delete_file(
         table,
         3,
         partition=Record(),
+        aimed_at=lambda path: path == paths[2],
+        bounds=True,
+    )
+    _duckdb_deletes(table, paths[2:3])
+
+    _assert_deletes_applied_and_dropped(
+        table, cfg, _expected_after_deletes(paths, paths[2:3])
+    )
+
+
+def test_a_delete_file_naming_one_rewritten_and_one_live_file_is_applied(table, cfg):
+    """Unequal bounds say nothing, so the file is read and its live rows dropped."""
+    paths = _data_files(table)
+    commit_delete_file(
+        table,
+        DELETED_PER_FILE,
+        partition=Record(),
         aimed_at=lambda path: path in paths[:2],
         bounds=True,
     )
     rewrite_files(table, paths[:1])
+    live = _data_files(table)
 
-    _assert_left_untouched(table, cfg)
+    _assert_deletes_applied_and_dropped(
+        table, cfg, _expected_after_deletes(live, paths[1:2])
+    )
+
+
+def test_deletes_on_a_partitioned_table_are_applied(evolved, cfg):
+    """Filed under the partition of the file they name, as the spec has it."""
+    append_rows(evolved, list(range(500, 520)))
+    new = [
+        path for path in _data_files(evolved) if path not in _data_files_before(evolved)
+    ]
+    commit_delete_file(
+        evolved,
+        5,
+        partition=Record(0),
+        aimed_at=lambda path: path in new,
+        bounds=True,
+    )
+    before = sorted(evolved.scan().to_arrow().column("id").to_pylist())
+    assert len(before) == FILES * 10 + 20 - 5
+
+    outcome = compact_table(evolved, evolved.io, cfg())
+
+    assert outcome.kind == "compacted", outcome
+    evolved.refresh()
+    assert sorted(evolved.scan().to_arrow().column("id").to_pylist()) == before
+    assert _delete_files(evolved) == []
+
+
+def _data_files_before(tbl) -> list[str]:
+    """The data files of the snapshot before the current one."""
+    parent = tbl.metadata.snapshot_by_id(tbl.current_snapshot().parent_snapshot_id)
+    return [
+        task.file.file_path
+        for task in tbl.scan(snapshot_id=parent.snapshot_id).plan_files()
+    ]
+
+
+def test_deletes_make_a_table_due_whatever_the_small_file_gates_say(table, cfg):
+    paths = _data_files(table)
+    _duckdb_deletes(table, paths[:1])
+
+    _assert_deletes_applied_and_dropped(
+        table,
+        cfg,
+        _expected_after_deletes(paths, paths[:1]),
+        min_input_files=FILES + 1,
+        rewrite_min_small_fraction=1.1,
+    )
+
+
+def test_fewer_deletes_than_the_threshold_wait_for_the_gates(table, cfg):
+    paths = _data_files(table)
+    _duckdb_deletes(table, paths[:2])
+    head = table.current_snapshot().snapshot_id
+
+    outcome = compact_table(
+        table, table.io, cfg(min_input_files=FILES + 1, min_delete_files=3)
+    )
+
+    assert outcome.kind == "healthy", outcome
+    assert "2 delete file(s)" in outcome.message, outcome
+    table.refresh()
+    assert table.current_snapshot().snapshot_id == head
+
+
+def test_a_reader_that_misses_a_delete_commits_nothing(table, cfg, monkeypatch):
+    """The row check: the manifests and delete files say how many rows survive.
+
+    Here the reader ignores the positions it is handed, as PyIceberg's own
+    matching does on some DuckDB 1.5 tables. The rewrite holds every row, the
+    deleted ones too, and must not be committed.
+    """
+    paths = _data_files(table)
+    _duckdb_deletes(table, paths[:1])
+    head = table.current_snapshot().snapshot_id
+    real = maintenance.ArrowScan._record_batches_from_scan_tasks_and_deletes
+
+    def deaf(self, tasks, deletes_per_file):
+        return real(self, tasks, {})
+
+    monkeypatch.setattr(
+        maintenance.ArrowScan, "_record_batches_from_scan_tasks_and_deletes", deaf
+    )
+
+    outcome = run_operation(
+        "t", "compact", "compaction", partial(compact_table, table, table.io, cfg())
+    )
+
+    assert outcome.kind == "failed", outcome
+    assert "not committed" in outcome.message, outcome
+    table.refresh()
+    assert table.current_snapshot().snapshot_id == head
+
+
+def test_a_delete_committed_during_the_rewrite_survives(
+    table, cfg, warehouse, monkeypatch
+):
+    """The swap drops every delete file: only those of the snapshot it read.
+
+    A DuckDB DELETE that lands while the rewrite streams is not in the rewrite,
+    so the swap must lose the race rather than drop it.
+    """
+    paths = _data_files(table)
+    _duckdb_deletes(table, paths[:1])
+    real = maintenance._dataframe_to_data_files
+    raced = []
+
+    def racing(*args, **kwargs):
+        if not raced:
+            raced.append(warehouse.load_table("ns.small_files"))
+            _duckdb_deletes(raced[0], paths[1:2])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(maintenance, "_dataframe_to_data_files", racing)
+
+    outcome = run_operation(
+        "t", "compact", "compaction", partial(compact_table, table, table.io, cfg())
+    )
+
+    assert outcome.kind == "conflict", outcome
+    table.refresh()
+    assert table.current_snapshot() == raced[0].current_snapshot()
+    assert _checksum(table) == _expected_after_deletes(paths, paths[:2])
+
+
+def test_the_swap_counts_the_dropped_deletes_in_its_summary(table, cfg):
+    """`total-delete-files` comes out at zero, where the parent counted them."""
+    paths = _data_files(table)
+    for count, path in enumerate(paths[:2], start=1):
+        commit_delete_file(
+            table,
+            DELETED_PER_FILE,
+            partition=Record(),
+            aimed_at=lambda candidate, path=path: candidate == path,
+            bounds=True,
+            summary={
+                "total-data-files": str(FILES),
+                "total-delete-files": str(count),
+                "total-position-deletes": str(count * DELETED_PER_FILE),
+            },
+        )
+
+    assert compact_table(table, table.io, cfg()).kind == "compacted"
+
+    table.refresh()
+    deleted = table.metadata.snapshot_by_id(table.current_snapshot().parent_snapshot_id)
+    assert deleted.summary["removed-delete-files"] == "2"
+    assert deleted.summary["total-delete-files"] == "0"
+    assert table.current_snapshot().summary["total-delete-files"] == "0"
 
 
 def test_a_later_delete_on_a_compacted_table_blocks_again(table, cfg):
@@ -1201,3 +1406,68 @@ def test_files_from_before_a_coarser_partitioning_are_merged(warehouse, cfg):
     tbl.refresh()
     assert len(_data_files(tbl)) == 2
     assert _rows(tbl)["id"] == list(range(60))
+
+
+def test_a_delete_that_spells_a_live_path_differently_is_not_applied(table, cfg):
+    """The spec, Java and PyIceberg match a position delete's path exactly.
+
+    `file://<path>` reaches the same object but no reader applies it; DuckDB
+    might. Applying it would delete rows every reader shows, so it is a skip.
+    """
+    commit_delete_file(
+        table, 3, partition=Record(), spell=lambda path: f"file://{path}"
+    )
+
+    _assert_left_untouched(table, cfg)
+
+
+def test_a_scan_that_misses_a_live_file_rewrites_nothing(table, cfg, monkeypatch):
+    """The swap removes every live data file, so the rewrite must read them all."""
+    from pyiceberg.table import DataScan
+
+    original = DataScan.plan_files
+
+    def short(self):
+        return list(original(self))[1:]
+
+    monkeypatch.setattr(DataScan, "plan_files", short)
+    head = table.current_snapshot().snapshot_id
+
+    outcome = run_operation(
+        "t", "compact", "compaction", partial(compact_table, table, table.io, cfg())
+    )
+
+    assert outcome.kind == "failed", outcome
+    assert "not rewritten" in outcome.message, outcome
+    table.refresh()
+    assert table.current_snapshot().snapshot_id == head
+
+
+def test_a_live_empty_data_file_does_not_stop_compaction(table, cfg):
+    """PyIceberg's plan skips a file with no rows; the live-set check must too."""
+    empty = f"{table.metadata.location}/data/empty.parquet"
+    pq.write_table(table.schema().as_arrow().empty_table(), empty)
+    table.add_files([empty])
+    table.refresh()
+    before = _rows(table)
+
+    outcome = compact_table(table, table.io, cfg())
+
+    assert outcome.kind == "compacted", outcome
+    table.refresh()
+    assert _rows(table) == before
+    assert empty not in _data_files(table)
+
+
+def test_bounds_that_spell_a_live_path_differently_are_not_applied(table, cfg):
+    paths = _data_files(table)
+    commit_delete_file(
+        table,
+        3,
+        partition=Record(),
+        aimed_at=lambda path: path == paths[0],
+        spell=lambda path: f"file://{path}",
+        path_bound=f"file://{paths[0]}".encode(),
+    )
+
+    _assert_left_untouched(table, cfg)

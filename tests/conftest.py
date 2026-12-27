@@ -57,6 +57,7 @@ _BASE = Config(
     aws_region="auto",
     small_file_max_bytes=32 * MIB,
     min_input_files=4,
+    min_delete_files=1,
     rewrite_min_small_fraction=0.0,
     rewrite_chunk_bytes=32 * MIB,
     commit_max_attempts=1,
