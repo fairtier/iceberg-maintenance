@@ -1172,6 +1172,10 @@ def test_the_swap_is_one_replace_snapshot(table, cfg):
         read.snapshot_id,
         swap.snapshot_id,
     ]
+    # The manifest list is the rewrite's manifest and nothing else.
+    manifests = swap.manifests(table.io)
+    assert len(manifests) == 1
+    assert manifests[0].added_snapshot_id == swap.snapshot_id
     # No snapshot of the table's history holds an empty table.
     for snapshot in table.metadata.snapshots:
         assert table.scan(snapshot_id=snapshot.snapshot_id).to_arrow().num_rows

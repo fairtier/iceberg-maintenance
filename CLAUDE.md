@@ -123,7 +123,12 @@ by the API, so change both together.
   `replace` (`_ReplaceEverything`): no intermediate snapshot (0.15.0 committed
   a `delete` that left the table empty, then an `append`), and readers that
   follow appends do not take the compaction for new rows
-  (`test_the_swap_is_one_replace_snapshot`). A crash before commit leaves the
+  (`test_the_swap_is_one_replace_snapshot`). Its manifest list is the
+  rewrite's manifest alone: no DELETED entries for what it removed, and no
+  carried-over manifest of an earlier delete's DELETED entries, because the
+  sweep counts DELETED entries as references and would never free those files
+  (`test_files_an_earlier_delete_removed_are_released_after_a_compaction`).
+  A crash before commit leaves the
   table completely untouched (only orphan parquet in storage, which the sweep
   below reclaims).
 - **The sweep refuses before it deletes.** `orphans.py` is the only code here

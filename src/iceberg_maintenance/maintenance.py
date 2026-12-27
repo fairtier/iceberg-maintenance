@@ -763,13 +763,15 @@ class _ReplaceEverything(_DeleteFiles):
     `delete` that left the table empty, then an `append`), and readers that
     follow a table incrementally by its appends skip it, as they must: no row
     is new. PyIceberg 0.12.0 has no rewrite producer, so this is its delete
-    producer (what `delete(ALWAYS_TRUE)` plans: every live data file, as
-    DELETED entries) with our files added to the same snapshot.
+    producer (it plans and counts what `delete(ALWAYS_TRUE)` would remove:
+    every live data file) with our files added to the same snapshot.
 
     PyIceberg's delete carries every non-DATA manifest forward, which is right
     for a delete that leaves rows behind and wrong for the swap: once every
-    data file is gone, no delete has anything left to name. So the snapshot it
-    commits lists only the manifest of our files. A file a snapshot's manifest
+    data file is gone, no delete has anything left to name. It also carries
+    forward DATA manifests that hold only DELETED entries from an earlier
+    snapshot. So the snapshot this commits lists only the manifest of our
+    files. A file a snapshot's manifest
     list does not reach is not in that snapshot; that is all removing one is
     in the spec. Java also writes the removed files as DELETED entries, for
     changelog readers; this writes none, for data files either. Changelog
@@ -806,11 +808,19 @@ class _ReplaceEverything(_DeleteFiles):
         return []
 
     def _existing_manifests(self) -> list:
-        kept = []
         dropped = []
         for manifest in super()._existing_manifests():
             if manifest.content == ManifestContent.DATA:
-                kept.append(manifest)
+                # Under ALWAYS_TRUE every live data entry is planned for
+                # removal, so what comes back holds DELETED entries only, and
+                # carrying it would keep the files they name referenced (see
+                # above). A live entry here would be a plan this swap does not
+                # understand: refuse it rather than keep or drop its rows.
+                if manifest.fetch_manifest_entry(io=self._io, discard_deleted=True):
+                    raise RuntimeError(
+                        "the swap would keep a live data manifest "
+                        f"({manifest.manifest_path.rsplit('/', 1)[-1]})"
+                    )
             else:
                 dropped += [
                     entry.data_file
@@ -819,7 +829,7 @@ class _ReplaceEverything(_DeleteFiles):
                     )
                 ]
         self._dropped_deletes = tuple(dropped)
-        return kept
+        return []
 
     def _summary(self, snapshot_properties: dict[str, str] = EMPTY_DICT) -> Summary:
         # PyIceberg's summary arithmetic refuses `replace` (it implements
