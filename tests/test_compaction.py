@@ -1139,10 +1139,43 @@ def test_the_swap_counts_the_dropped_deletes_in_its_summary(table, cfg):
     assert compact_table(table, table.io, cfg()).kind == "compacted"
 
     table.refresh()
-    deleted = table.metadata.snapshot_by_id(table.current_snapshot().parent_snapshot_id)
-    assert deleted.summary["removed-delete-files"] == "2"
-    assert deleted.summary["total-delete-files"] == "0"
-    assert table.current_snapshot().summary["total-delete-files"] == "0"
+    swap = table.current_snapshot().summary
+    assert swap["removed-delete-files"] == "2"
+    assert swap["total-delete-files"] == "0"
+    assert swap["total-position-deletes"] == "0"
+
+
+def test_the_swap_is_one_replace_snapshot(table, cfg):
+    """Compaction is one `replace` snapshot on top of the one it read.
+
+    Two snapshots (a `delete` emptying the table, then an `append`) left a
+    state to time-travel to with no rows, and readers that follow a table by
+    its appends took the compaction for new data.
+    """
+    paths = _data_files(table)
+    _duckdb_deletes(table, paths[:2])
+    table.refresh()
+    read = table.current_snapshot()
+    rows = table.scan().to_arrow().num_rows
+
+    assert compact_table(table, table.io, cfg(min_delete_files=1)).kind == "compacted"
+
+    table.refresh()
+    swap = table.current_snapshot()
+    assert swap.parent_snapshot_id == read.snapshot_id
+    assert swap.summary.operation == Operation.REPLACE
+    assert swap.summary["iceberg-maintenance.compacted"] == "true"
+    assert swap.summary["added-records"] == str(rows)
+    assert swap.summary["deleted-data-files"] == str(len(paths))
+    assert swap.summary["removed-delete-files"] == "2"
+    assert [s.snapshot_id for s in table.metadata.snapshots][-2:] == [
+        read.snapshot_id,
+        swap.snapshot_id,
+    ]
+    # No snapshot of the table's history holds an empty table.
+    for snapshot in table.metadata.snapshots:
+        assert table.scan(snapshot_id=snapshot.snapshot_id).to_arrow().num_rows
+    assert table.scan().to_arrow().num_rows == rows
 
 
 def test_a_later_delete_on_a_compacted_table_blocks_again(table, cfg):
