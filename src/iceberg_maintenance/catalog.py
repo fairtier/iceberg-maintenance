@@ -23,6 +23,17 @@ in place for the token call too, and for the separate session `_fetch_config`
 opens. That is safe only because pyiceberg is pinned exactly (see
 pyproject.toml); `tests/test_catalog_http.py` drives a real `RestCatalog`
 against a local stub server and fails if a future version stops calling it.
+
+What it does not bound: name resolution (`getaddrinfo` runs before the connect
+timeout starts), and requests under SigV4 signing, which mounts its own adapter
+on the catalog URI and would win over these (off on a box; do not turn it on
+without bounding that adapter too).
+
+Loading it through `py-catalog-impl` also changes one thing about
+`load_catalog`: it hands the class the given properties only, without merging
+`PYICEBERG_CATALOG__BOX__*` variables or `.pyiceberg.yaml`, and refuses a `type`
+from them. This job is configured by its own variables (config.py), so nothing
+is lost, but do not configure the catalog through PyIceberg's.
 """
 
 from typing import Any

@@ -119,7 +119,8 @@ corrupted data).
 > catalog call (the token, the config, the listings, the loads, the commit)
 > now gives up after `CATALOG_HTTP_TIMEOUT_SECONDS` of silence and raises a
 > timeout, which both retries treat like a refused connection. It bounds
-> silence, not a slow answer that is still arriving. A commit that timed out
+> silence, not a slow answer that is still arriving (nor a hung DNS lookup,
+> which happens before the connect timeout starts). A commit that timed out
 > may have landed, so the commit retry re-reads the table first, as after a
 > lost `5xx` response. `python -m iceberg_maintenance.verify` opens the catalog
 > the same way and retries its listings and loads the same way.

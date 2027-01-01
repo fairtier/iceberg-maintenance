@@ -97,7 +97,7 @@ def test_catalog_http_timeout_is_read(monkeypatch):
     assert load_config().catalog_http_timeout_seconds == 2.5
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "nan"])
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
 def test_catalog_http_timeout_must_be_positive(monkeypatch, value):
     """Zero is not "no timeout" to requests: it fails every call at once."""
     _set(monkeypatch, CATALOG_HTTP_TIMEOUT_SECONDS=value)

@@ -6,6 +6,7 @@ job also runs standalone (`python -m iceberg_maintenance`) with only the
 required connection variables set.
 """
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -35,11 +36,12 @@ def _positive_float(name: str, default: str) -> float:
     """Read a duration that must be above zero.
 
     For a timeout, zero or less is not "no timeout" to `requests` but an
-    immediate failure (or a `ValueError`), so a typo would fail every call.
+    immediate failure (or a `ValueError`), so a typo would fail every call;
+    infinity would quietly bring back the unbounded wait.
     """
     value = float(os.environ.get(name, default))
-    if not value > 0:
-        raise SystemExit(f"{name}={value!r} must be greater than zero")
+    if not (value > 0 and math.isfinite(value)):
+        raise SystemExit(f"{name}={value!r} must be a finite number above zero")
     return value
 
 
