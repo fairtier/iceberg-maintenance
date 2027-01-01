@@ -111,6 +111,19 @@ corrupted data).
 > round for a later outage; after it
 > each read is asked once. The sweep's re-check just before it deletes is
 > deliberately not retried: no answer there still deletes nothing.
+>
+> **Neither retry can act on a call that never returns**, and PyIceberg's REST
+> catalog sets no HTTP timeout, so a connection the catalog stopped answering
+> without closing (a stalled node, a half-open socket) used to hang the run
+> for good, and with `concurrencyPolicy: Forbid` the nights after it. Every
+> catalog call (the token, the config, the listings, the loads, the commit)
+> now gives up after `CATALOG_HTTP_TIMEOUT_SECONDS` of silence and raises a
+> timeout, which both retries treat like a refused connection. It bounds
+> silence, not a slow answer that is still arriving (nor a hung DNS lookup,
+> which happens before the connect timeout starts). A commit that timed out
+> may have landed, so the commit retry re-reads the table first, as after a
+> lost `5xx` response. `python -m iceberg_maintenance.verify` opens the catalog
+> the same way and retries its listings and loads the same way.
 
 ### Orphan-file sweep
 
@@ -361,6 +374,7 @@ chart). Defaults mirror that chart's `values.yaml`.
 | `COMMIT_RETRY_BACKOFF_SECONDS` | `15`         | First backoff between those attempts; doubles (15s, 30s, 60s, 120s) |
 | `CATALOG_MAX_ATTEMPTS`       | `5`            | Attempts of each catalog read (the catalog's start, the listings, a table's load) against an *unavailable* catalog. All reads together sleep at most two full rounds of the backoffs per run; after it each read is asked once. A `4xx` is never retried |
 | `CATALOG_RETRY_BACKOFF_SECONDS` | `15`        | First backoff between those attempts; doubles (15s, 30s, 60s, 120s) |
+| `CATALOG_HTTP_TIMEOUT_SECONDS` | `60`         | How long one catalog HTTP call may wait in silence (to connect, or for the next bytes of a response) before it fails as a timeout, which the two retries above take as an unavailable catalog. Must be above zero |
 | `REWRITE_CHUNK_BYTES`        | `134217728`    | Streaming chunk size — the **only** thing that sets peak rewrite memory (constant in table size), and the approximate output data-file size |
 | `MAX_SNAPSHOT_AGE_MS`        | `604800000`    | Time-travel window; snapshots older than this are expired (7 days)         |
 | `MIN_SNAPSHOTS_TO_KEEP`      | `5`            | Retention floor: always keep the newest N snapshots regardless of age      |

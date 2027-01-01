@@ -94,6 +94,7 @@ from pyiceberg.table.update.snapshot import _DeleteFiles, _SnapshotProducer
 from pyiceberg.typedef import EMPTY_DICT
 
 from . import orphans, report, telemetry
+from .catalog import catalog_properties
 from .config import MIB, Config, load_config
 from .telemetry import tracer
 
@@ -649,6 +650,9 @@ _UNAVAILABLE_CATALOG = (
     # mid-recovery — the 2026-08-27 failure verbatim ("Connection refused"),
     # which threw away a completed 1.4 GiB rewrite.
     requests.exceptions.ConnectionError,
+    # Something answered the connection and then went silent for
+    # CATALOG_HTTP_TIMEOUT_SECONDS (catalog.py): a half-open connection, a
+    # stalled node. Without that timeout this never happened; the call hung.
     requests.exceptions.Timeout,
     # 503: up, not serving yet.
     ServiceUnavailableError,
@@ -707,6 +711,16 @@ class CatalogPatience:
                 self.slept += delay
                 self._sleep(delay)
         raise AssertionError("unreachable")  # pragma: no cover
+
+
+def open_catalog(cfg: Config, patience: CatalogPatience):
+    """Open the box's catalog, waiting out one that is merely unavailable.
+
+    Its start is two requests to the token endpoint and one to the catalog's
+    config, each bounded by `CATALOG_HTTP_TIMEOUT_SECONDS` (catalog.py) and
+    retried under `patience` like any other read.
+    """
+    return patience.call("catalog", load_catalog, "box", **catalog_properties(cfg))
 
 
 def _swap_already_landed(table, data_files) -> bool:
@@ -1817,18 +1831,7 @@ def main() -> int:
     try:
         with tracer.start_as_current_span("iceberg.maintenance.run") as run_span:
             patience = CatalogPatience(cfg)
-            catalog = patience.call(
-                "catalog",
-                load_catalog,
-                "box",
-                **{
-                    "type": "rest",
-                    "uri": cfg.catalog_uri,
-                    "warehouse": cfg.warehouse,
-                    "credential": cfg.credential,
-                    "oauth2-server-uri": cfg.oidc_token_url,
-                },
-            )
+            catalog = open_catalog(cfg, patience)
             s3_io = direct_s3_io(cfg)
 
             maintain_warehouse(catalog, s3_io, cfg, summary, patience)

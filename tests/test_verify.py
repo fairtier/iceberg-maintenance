@@ -19,11 +19,16 @@ import os
 
 import pyarrow
 import pytest
+from pyiceberg.exceptions import ServerError, ServiceUnavailableError
 from pyiceberg.expressions import AlwaysTrue
 from pyiceberg.io.pyarrow import PyArrowFileIO
 
-from iceberg_maintenance import verify
-from iceberg_maintenance.maintenance import compact_table, expire_snapshots
+from iceberg_maintenance import maintenance, verify
+from iceberg_maintenance.maintenance import (
+    CatalogPatience,
+    compact_table,
+    expire_snapshots,
+)
 from iceberg_maintenance.orphans import Orphan, SweepRefused, find_orphans
 
 
@@ -204,3 +209,83 @@ def test_a_named_table_is_the_only_one_checked(swept, warehouse, cfg, capsys):
     assert "=== ns.small_files" in out
     assert "ns.other" not in out
     assert "1 table(s) checked" in out
+
+
+class _Flapping:
+    """A catalog whose reads answer 503 `failures` times each, then pass through."""
+
+    def __init__(self, catalog, failures: int):
+        self._catalog = catalog
+        self.left = {"list_namespaces": failures, "list_tables": failures}
+        self.left["load_table"] = failures
+        self.calls: dict[str, int] = {}
+
+    def _read(self, name, *args):
+        self.calls[name] = self.calls.get(name, 0) + 1
+        if self.left[name]:
+            self.left[name] -= 1
+            raise ServiceUnavailableError("Authorization service is unavailable")
+        return getattr(self._catalog, name)(*args)
+
+    def list_namespaces(self, *args):
+        return self._read("list_namespaces", *args)
+
+    def list_tables(self, ns):
+        return self._read("list_tables", ns)
+
+    def load_table(self, ident):
+        return self._read("load_table", ident)
+
+
+def test_verify_waits_out_an_unavailable_catalog(swept, warehouse, cfg, capsys):
+    """The listings and each table's load retry as the nightly run's do."""
+    catalog = _Flapping(warehouse, failures=1)
+    slept: list[float] = []
+    config = cfg(catalog_max_attempts=3, catalog_retry_backoff_seconds=15)
+    patience = CatalogPatience(config, sleep=slept.append)
+
+    assert verify.run(catalog, _io(), config, [], False, 0, patience) == 0
+
+    assert "every check passed" in capsys.readouterr().out
+    assert catalog.calls == {"list_namespaces": 3, "list_tables": 2, "load_table": 2}
+    assert slept == [15, 15, 15]
+
+
+def test_verify_gives_up_on_a_catalog_that_stays_down(swept, warehouse, cfg):
+    """Bounded: a catalog still down after the attempts fails the check, loudly."""
+    catalog = _Flapping(warehouse, failures=99)
+    slept: list[float] = []
+    config = cfg(catalog_max_attempts=3, catalog_retry_backoff_seconds=15)
+    patience = CatalogPatience(config, sleep=slept.append)
+
+    with pytest.raises(ServiceUnavailableError):
+        verify.run(catalog, _io(), config, [], False, 0, patience)
+    assert catalog.calls == {"list_namespaces": 3}
+    assert slept == [15, 30]
+
+
+def test_verify_start_waits_out_a_flapping_token_endpoint(
+    swept, warehouse, cfg, monkeypatch, capsys
+):
+    """`main` opens the catalog the way the nightly run does, retry included."""
+    calls = []
+
+    def load_catalog(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) < 3:
+            raise ServerError("RESTError 502: Received unexpected JSON Payload")
+        return warehouse
+
+    monkeypatch.setattr(maintenance, "load_catalog", load_catalog)
+    monkeypatch.setattr(verify, "direct_s3_io", lambda c: _io())
+    monkeypatch.setattr(
+        verify,
+        "load_config",
+        lambda: cfg(catalog_max_attempts=5, catalog_retry_backoff_seconds=0.0),
+    )
+
+    assert verify.main([]) == 0
+    assert len(calls) == 3
+    # The bounded catalog, not pyiceberg's plain one.
+    assert calls[0]["py-catalog-impl"].endswith(".BoundedRestCatalog")
+    assert calls[0]["iceberg-maintenance.http-timeout-seconds"] == "60.0"

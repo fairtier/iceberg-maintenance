@@ -37,11 +37,17 @@ import argparse
 import sys
 from dataclasses import dataclass, field
 
-from pyiceberg.catalog import load_catalog
 from pyiceberg.manifest import ManifestContent
 
 from .config import MIB, Config, load_config
-from .maintenance import all_namespaces, direct_s3_io, release_memory, stream_batches
+from .maintenance import (
+    CatalogPatience,
+    all_namespaces,
+    direct_s3_io,
+    open_catalog,
+    release_memory,
+    stream_batches,
+)
 from .orphans import (
     SweepRefused,
     find_orphans,
@@ -328,12 +334,16 @@ def print_checks(checks: list[Check]) -> None:
             print(f"  [FAIL] {check.name} — {check.detail}")
 
 
-def identifiers(catalog, wanted: list[str]):
+def identifiers(catalog, wanted: list[str], patience: CatalogPatience):
     """The tables to check: the ones named, or every table in the warehouse."""
     if wanted:
         return [tuple(name.split(".")) for name in wanted]
     return [
-        ident for ns in all_namespaces(catalog) for ident in catalog.list_tables(ns)
+        ident
+        for ns in all_namespaces(catalog, patience)
+        for ident in patience.call(
+            f"list tables in {'.'.join(ns)}", catalog.list_tables, ns
+        )
     ]
 
 
@@ -370,31 +380,44 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = load_config()
-    catalog = load_catalog(
-        "box",
-        **{
-            "type": "rest",
-            "uri": cfg.catalog_uri,
-            "warehouse": cfg.warehouse,
-            "credential": cfg.credential,
-            "oauth2-server-uri": cfg.oidc_token_url,
-        },
-    )
+    # The nightly run's catalog wiring and patience, so a verification pod
+    # cloned off the CronJob rides out the same blips (CATALOG_MAX_ATTEMPTS,
+    # CATALOG_RETRY_BACKOFF_SECONDS) and cannot hang on a silent catalog
+    # (CATALOG_HTTP_TIMEOUT_SECONDS).
+    patience = CatalogPatience(cfg)
+    catalog = open_catalog(cfg, patience)
     io = direct_s3_io(cfg)
-    return run(catalog, io, cfg, args.table, args.read_back, args.rows)
+    return run(catalog, io, cfg, args.table, args.read_back, args.rows, patience)
 
 
-def run(catalog, io, cfg: Config, wanted, do_read_back: bool, rows: int) -> int:
-    """The body of `main`, separated from argument parsing and catalog wiring."""
+def run(
+    catalog,
+    io,
+    cfg: Config,
+    wanted,
+    do_read_back: bool,
+    rows: int,
+    patience: CatalogPatience | None = None,
+) -> int:
+    """The body of `main`, separated from argument parsing and catalog wiring.
+
+    The catalog reads (the listings, each table's load) retry under
+    `patience`, the nightly run's bounded wait for an unavailable catalog. A
+    read that still fails raises and the verdict is no verdict: a nonzero exit
+    with a traceback, never a pass.
+    """
+    patience = CatalogPatience(cfg) if patience is None else patience
     print(
         f"verify: warehouse={cfg.warehouse} mode={cfg.orphan_sweep_mode} "
         f"min-age={cfg.orphan_min_age_seconds}s (READ-ONLY — nothing is deleted)"
     )
     tables = 0
     failed: list[str] = []
-    for ident in identifiers(catalog, wanted):
+    for ident in identifiers(catalog, wanted, patience):
         tables += 1
-        table = catalog.load_table(ident)
+        table = patience.call(
+            f"load table {'.'.join(ident)}", catalog.load_table, ident
+        )
         # Same substitution the nightly run makes: Lakekeeper forces an IO whose
         # signer never fires (see direct_s3_io).
         table.io = io
