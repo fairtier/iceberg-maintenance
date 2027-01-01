@@ -669,42 +669,42 @@ class CatalogPatience:
     Reads only — the catalog's own start (config and token), the namespace and
     table listings, each table's load. They are idempotent, so retrying one
     re-asks a question and writes nothing; commits keep their own retry
-    (`commit_swap`), and a 4xx is never retried. Doubling backoff from
-    `catalog_retry_backoff_seconds` over `catalog_max_attempts` attempts. Once a
-    read has used them all and still failed, the rest of the run asks once
-    (until a read succeeds again), so a catalog that is really gone costs the
-    run one round of patience, not one per table.
+    (`commit_swap`), a 4xx is never retried, and the orphan sweep's pre-delete
+    re-check deliberately does not come through here (no answer there must
+    still delete nothing). A read gets up to `catalog_max_attempts` attempts
+    with a doubling backoff from `catalog_retry_backoff_seconds`, but the
+    sleeping is budgeted **per run**: one full round of those backoffs (15 +
+    30 + 60 + 120 s by default) for all reads together. A catalog that is
+    really gone, or one that flaps on every read, costs the run that once, not
+    once per table; after it, each read is asked once.
     """
 
     def __init__(self, cfg: Config, sleep: Callable[[float], None] | None = None):
         self.attempts = max(cfg.catalog_max_attempts, 1)
         self.backoff = cfg.catalog_retry_backoff_seconds
-        self.spent = False
+        self.budget = sum(self.backoff * 2**i for i in range(self.attempts - 1))
+        self.slept = 0.0
         self._sleep = time.sleep if sleep is None else sleep
 
     def call(self, what: str, fn: Callable, *args, **kwargs):
-        attempts = 1 if self.spent else self.attempts
-        for attempt in range(1, attempts + 1):
+        for attempt in range(1, self.attempts + 1):
             try:
-                result = fn(*args, **kwargs)
+                return fn(*args, **kwargs)
             except _UNAVAILABLE_CATALOG as exc:
-                if attempt == attempts:
-                    self.spent = True
-                    raise
                 delay = self.backoff * 2 ** (attempt - 1)
+                if attempt == self.attempts or self.slept + delay > self.budget:
+                    raise
                 log.warning(
                     "%s: catalog unavailable on attempt %d/%d (%s: %s) — retrying in %.0fs",
                     what,
                     attempt,
-                    attempts,
+                    self.attempts,
                     type(exc).__name__,
                     exc,
                     delay,
                 )
+                self.slept += delay
                 self._sleep(delay)
-            else:
-                self.spent = False
-                return result
         raise AssertionError("unreachable")  # pragma: no cover
 
 

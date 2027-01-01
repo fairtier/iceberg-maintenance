@@ -104,10 +104,12 @@ corrupted data).
 > the run: on a box that stalled two minutes into one, the authorizer behind
 > the catalog stopped answering (`503 AuthorizationBackendError`) and the token
 > endpoint flapped `502`/`503` for about three minutes, and both attempts of
-> the Job failed, the second in `load_catalog` 90 s after the first. Once one
-> read has spent its attempts, the rest of the run asks once (until a read
-> succeeds again), so a catalog that is really gone costs one round of
-> patience, not one per table.
+> the Job failed, the second in `load_catalog` 90 s after the first. The
+> sleeping is budgeted per run: all reads together wait at most one full round
+> of the backoffs (about 3.75 min by default), so a catalog that is really
+> gone, or flaps on every read, costs one round, not one per table; after it
+> each read is asked once. The sweep's re-check just before it deletes is
+> deliberately not retried: no answer there still deletes nothing.
 
 ### Orphan-file sweep
 
@@ -165,22 +167,21 @@ paying for.
 
 **A night that finds a whole table's worth is usually expiry, not a leak.**
 PyIceberg's snapshot expiry deletes no files, so an armed sweep is the storage
-half of expiry: a file becomes an orphan the night the last retained snapshot
-that reaches it expires. A table that is rewritten whole (a `replace` load, a
-compaction) keeps its previous copy reachable until then, and on a table written
-rarely that is a long time: `MIN_SNAPSHOTS_TO_KEEP` holds the newest snapshots
-whatever their age, so a table loaded once a month keeps last month's copy
-until this month's load pushes those snapshots out of the floor. By then the
-files are far older than `ORPHAN_MIN_AGE_SECONDS`, so the first run after the
-load finds the previous copy and (armed) deletes it in one pass: for a monthly
-`replace` of a 1.5 GiB table, about 1.5 GiB found and deleted that night, and
-nothing the next. A copy can also go in two steps: files a writer's delete
-recorded as `DELETED` entries stay referenced (see above) until the snapshot
-holding those entries expires too. Between loads such a table costs up to two
-copies (the load's own files, still reachable from the load's snapshots in the
-floor, plus compaction's output). None of this is a backlog: the thing to watch
-is what a run found and did **not** delete (`ORPHAN_MAX_DELETES`, a failed
-delete) growing run over run.
+half of expiry. A file becomes an orphan the night the last retained snapshot
+that reaches it expires: every snapshot whose manifests list it, the `DELETED`
+entry of the overwrite that replaced it included (see above), has left both
+the `MAX_SNAPSHOT_AGE_MS` window and the newest `MIN_SNAPSHOTS_TO_KEEP`. On a
+table rewritten whole and rarely (a monthly `replace` load), the floor is what
+holds old copies, so how many it holds depends on how many snapshots each
+write commits: a plain PyIceberg overwrite commits two (a `delete` and an
+`append`), so the default floor of 5 keeps about three copies, while a load
+that commits more snapshots than the floor (a streamed load with interim
+commits, hundreds of snapshots) pushes everything older out at once, and the
+next run frees the copy that load replaced. Either way the freed files are far
+older than `ORPHAN_MIN_AGE_SECONDS`, so an armed run finds **and deletes** a
+whole copy of the table in one pass, and nothing the night after. None of this
+is a backlog: the thing to watch is what a run found and did **not** delete
+(`ORPHAN_MAX_DELETES`, a failed delete) growing run over run.
 
 ### The verifier — `python -m iceberg_maintenance.verify`
 
@@ -352,7 +353,7 @@ chart). Defaults mirror that chart's `values.yaml`.
 | `REWRITE_MIN_SMALL_FRACTION` | `0.3`          | Write-amplification gate: rewrite only when small files are ≥ this fraction of the table by bytes |
 | `COMMIT_MAX_ATTEMPTS`        | `5`            | Offers of the finished rewrite to an *unavailable* catalog before giving up. A lost commit race is never retried |
 | `COMMIT_RETRY_BACKOFF_SECONDS` | `15`         | First backoff between those attempts; doubles (15s, 30s, 60s, 120s) |
-| `CATALOG_MAX_ATTEMPTS`       | `5`            | Attempts of each catalog read (the catalog's start, the listings, a table's load) against an *unavailable* catalog; after one read spends them, the rest of the run asks once. A `4xx` is never retried |
+| `CATALOG_MAX_ATTEMPTS`       | `5`            | Attempts of each catalog read (the catalog's start, the listings, a table's load) against an *unavailable* catalog. All reads together sleep at most one full round of the backoffs per run; after it each read is asked once. A `4xx` is never retried |
 | `CATALOG_RETRY_BACKOFF_SECONDS` | `15`        | First backoff between those attempts; doubles (15s, 30s, 60s, 120s) |
 | `REWRITE_CHUNK_BYTES`        | `134217728`    | Streaming chunk size — the **only** thing that sets peak rewrite memory (constant in table size), and the approximate output data-file size |
 | `MAX_SNAPSHOT_AGE_MS`        | `604800000`    | Time-travel window; snapshots older than this are expired (7 days)         |

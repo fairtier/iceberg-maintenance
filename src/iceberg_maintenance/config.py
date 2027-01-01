@@ -178,9 +178,9 @@ def load_config() -> Config:
         # endpoint flapped 502/503 for about three minutes, and both attempts
         # of the Job failed — one retry 90 s later landed in the same bad
         # minutes. Bounded like the commit retry, and for the same reason
-        # (concurrencyPolicy Forbid); once one read has spent its patience
-        # the rest of the run asks once, so a catalog that is really gone
-        # costs one round of it, not one per table.
+        # (concurrencyPolicy Forbid), and per run: all reads together sleep at
+        # most one full round of these backoffs, so a catalog that is really
+        # gone (or flaps on every read) costs one round, not one per table.
         catalog_max_attempts=int(os.environ.get("CATALOG_MAX_ATTEMPTS", "5")),
         catalog_retry_backoff_seconds=float(
             os.environ.get("CATALOG_RETRY_BACKOFF_SECONDS", "15")

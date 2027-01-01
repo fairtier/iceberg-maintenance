@@ -95,21 +95,24 @@ def test_patience_is_bounded_and_spent_once_per_run(table, cfg, warehouse):
     assert slept == [15, 30]
 
 
-def test_an_answer_restores_the_patience(cfg):
-    wait, slept = patience(cfg, attempts=2)
-    unavailable = ServiceUnavailableError("down")
+def test_the_sleep_budget_is_per_run_not_per_read(cfg):
+    """A catalog that flaps on every read must not cost a round per table."""
+    wait, slept = patience(cfg, attempts=3)  # budget: 15 + 30 s
+    flaps = {"n": 0}
 
-    def down():
-        raise unavailable
+    def flapping():
+        flaps["n"] += 1
+        if flaps["n"] % 2:
+            raise ServiceUnavailableError("down")
+        return "up"
 
+    for _ in range(3):
+        assert wait.call("read", flapping) == "up"
+    assert slept == [15, 15, 15]
+    # 45 s spent: the next read that fails is asked once.
     with pytest.raises(ServiceUnavailableError):
-        wait.call("first", down)
-    assert wait.spent
-    assert wait.call("second", lambda: "up") == "up"
-    assert not wait.spent
-    with pytest.raises(ServiceUnavailableError):
-        wait.call("third", down)
-    assert slept == [15, 15]
+        wait.call("read", flapping)
+    assert slept == [15, 15, 15]
 
 
 @pytest.mark.parametrize(
@@ -147,7 +150,6 @@ def test_a_refusal_is_not_retried(cfg):
     with pytest.raises(ForbiddenError):
         wait.call("read", forbidden)
     assert (len(calls), slept) == (1, [])
-    assert not wait.spent
 
 
 def test_the_catalog_start_waits_out_a_flapping_token_endpoint(

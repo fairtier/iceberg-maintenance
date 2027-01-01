@@ -177,6 +177,13 @@ by the API, so change both together.
   `_LOST_RACE` types must stay classified as `conflict`, never `failed`: contention is
   normal and must not page. On a state-unknown 5xx it re-reads the table
   before believing the commit failed.
+- **Catalog reads are retried; the sweep's re-check is not.** `CatalogPatience`
+  retries the walk's reads (`load_catalog`, the listings, `load_table`) on an
+  unavailable catalog, within one sleep budget for the whole run, so a dead or
+  flapping catalog costs one round of backoff, not one per table
+  (`test_the_sleep_budget_is_per_run_not_per_read`). Never route a write, or
+  the orphan sweep's pre-delete `load_table` in `_still_orphans`, through it:
+  no answer there must still delete nothing.
 - **Deletes are applied by us, by path, and checked by count.** The rewrite
   never uses PyIceberg's delete matching (`task.delete_files`), which misses
   real deletes: `plan_deletes` reads every manifest entry (DELETED ones too)
