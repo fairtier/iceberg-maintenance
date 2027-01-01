@@ -36,6 +36,7 @@ def test_defaults_match_chart(monkeypatch):
     assert cfg.commit_retry_backoff_seconds == 15
     assert cfg.catalog_max_attempts == 5
     assert cfg.catalog_retry_backoff_seconds == 15
+    assert cfg.catalog_http_timeout_seconds == 60
     assert cfg.max_snapshot_age_ms == 7 * 24 * 3600 * 1000
     assert cfg.min_snapshots_to_keep == 5
     # The sweep ships measuring, not deleting — arming it is a per-box decision
@@ -89,3 +90,16 @@ def test_orphan_sweep_mode_is_read(monkeypatch):
     cfg = load_config()
     assert cfg.orphan_sweep_mode == "delete"
     assert cfg.orphan_max_deletes == 25
+
+
+def test_catalog_http_timeout_is_read(monkeypatch):
+    _set(monkeypatch, CATALOG_HTTP_TIMEOUT_SECONDS="2.5")
+    assert load_config().catalog_http_timeout_seconds == 2.5
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan"])
+def test_catalog_http_timeout_must_be_positive(monkeypatch, value):
+    """Zero is not "no timeout" to requests: it fails every call at once."""
+    _set(monkeypatch, CATALOG_HTTP_TIMEOUT_SECONDS=value)
+    with pytest.raises(SystemExit, match="CATALOG_HTTP_TIMEOUT_SECONDS"):
+        load_config()

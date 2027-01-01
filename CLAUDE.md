@@ -48,6 +48,7 @@ rewrite to the commit and undo `commit_swap`'s retry. The long note in
 src/iceberg_maintenance/
   __init__.py       # version
   __main__.py       # entry point (python -m iceberg_maintenance)
+  catalog.py        # the REST catalog with a bounded HTTP timeout (BoundedRestCatalog)
   config.py         # environment-variable configuration (Config dataclass)
   maintenance.py    # compaction + snapshot expiry logic and the main loop
   orphans.py        # orphan-file sweep — the only code here that DELETES
@@ -176,7 +177,12 @@ by the API, so change both together.
   swap (`test_a_racing_delete_is_not_undone_whatever_its_label`). Both
   `_LOST_RACE` types must stay classified as `conflict`, never `failed`: contention is
   normal and must not page. On a state-unknown 5xx it re-reads the table
-  before believing the commit failed.
+  before believing the commit failed. Both retries act only on an exception,
+  so every catalog HTTP call must be bounded: open the catalog through
+  `open_catalog` / `catalog_properties` (`BoundedRestCatalog`, default 60 s of
+  silence), never a bare `load_catalog(type="rest")`, which waits forever on a
+  half-open connection (`tests/test_catalog_http.py`). The verifier opens and
+  reads the catalog the same way.
 - **Catalog reads are retried; the sweep's re-check is not.** `CatalogPatience`
   retries the walk's reads (`load_catalog`, the listings, `load_table`) on an
   unavailable catalog, within one sleep budget for the whole run, so a dead or

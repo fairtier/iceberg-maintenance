@@ -31,6 +31,18 @@ def _one_of(name: str, default: str, allowed: tuple[str, ...]) -> str:
     return value
 
 
+def _positive_float(name: str, default: str) -> float:
+    """Read a duration that must be above zero.
+
+    For a timeout, zero or less is not "no timeout" to `requests` but an
+    immediate failure (or a `ValueError`), so a typo would fail every call.
+    """
+    value = float(os.environ.get(name, default))
+    if not value > 0:
+        raise SystemExit(f"{name}={value!r} must be greater than zero")
+    return value
+
+
 def _otel_enabled() -> bool:
     """Telemetry is on when — and only when — an OTLP endpoint is configured.
 
@@ -76,6 +88,7 @@ class Config:
     commit_retry_backoff_seconds: float
     catalog_max_attempts: int
     catalog_retry_backoff_seconds: float
+    catalog_http_timeout_seconds: float
 
     # --- Snapshot-expiry knobs (the customer-visible time-travel window) ---
     max_snapshot_age_ms: int
@@ -185,6 +198,19 @@ def load_config() -> Config:
         catalog_max_attempts=int(os.environ.get("CATALOG_MAX_ATTEMPTS", "5")),
         catalog_retry_backoff_seconds=float(
             os.environ.get("CATALOG_RETRY_BACKOFF_SECONDS", "15")
+        ),
+        # How long one catalog HTTP call may sit in silence (connecting, or
+        # waiting for the next bytes of a response) before it is abandoned as
+        # a `Timeout`, which both retries above treat as an unavailable
+        # catalog. PyIceberg sets no timeout of its own, so without this a
+        # half-open connection hangs the run forever and no retry ever fires
+        # (catalog.py). 60 s is far above any answer a healthy Lakekeeper
+        # gives (milliseconds; a commit is one metadata write) and short
+        # against the retries' own minutes of backoff. A commit that times out
+        # may still land: `commit_swap` re-reads the table before it retries,
+        # exactly as after a lost 5xx response.
+        catalog_http_timeout_seconds=_positive_float(
+            "CATALOG_HTTP_TIMEOUT_SECONDS", "60"
         ),
         max_snapshot_age_ms=int(
             os.environ.get("MAX_SNAPSHOT_AGE_MS", str(7 * 24 * 3600 * 1000))

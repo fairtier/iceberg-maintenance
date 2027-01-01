@@ -65,6 +65,7 @@ _BASE = Config(
     commit_retry_backoff_seconds=0.0,
     catalog_max_attempts=1,
     catalog_retry_backoff_seconds=0.0,
+    catalog_http_timeout_seconds=60.0,
     max_snapshot_age_ms=7 * 24 * 3600 * 1000,
     min_snapshots_to_keep=5,
     # The sweep is the one operation that deletes, so the shared base has it
