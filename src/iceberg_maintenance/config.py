@@ -179,8 +179,9 @@ def load_config() -> Config:
         # of the Job failed — one retry 90 s later landed in the same bad
         # minutes. Bounded like the commit retry, and for the same reason
         # (concurrencyPolicy Forbid), and per run: all reads together sleep at
-        # most one full round of these backoffs, so a catalog that is really
-        # gone (or flaps on every read) costs one round, not one per table.
+        # most two full rounds of these backoffs (~7.5 min), so a catalog that
+        # is really gone (or flaps on every read) costs that once, not once
+        # per table, and an early blip leaves a full round for a later one.
         catalog_max_attempts=int(os.environ.get("CATALOG_MAX_ATTEMPTS", "5")),
         catalog_retry_backoff_seconds=float(
             os.environ.get("CATALOG_RETRY_BACKOFF_SECONDS", "15")

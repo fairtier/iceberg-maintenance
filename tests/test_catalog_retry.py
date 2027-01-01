@@ -82,22 +82,23 @@ def test_the_listings_wait_out_an_unavailable_catalog(table, cfg, warehouse):
 
 
 def test_patience_is_bounded_and_spent_once_per_run(table, cfg, warehouse):
-    """A catalog that is really gone: one round of waits, then one ask a table."""
+    """A catalog that is really gone: the run's budget of waits, then one ask a table."""
     warehouse.create_table("ns.second", schema=table.schema())
+    warehouse.create_table("ns.third", schema=table.schema())
     catalog = Flapping(warehouse, load_table=-1)  # never answers
-    wait, slept = patience(cfg, attempts=3)
+    wait, slept = patience(cfg, attempts=3)  # budget: 2 x (15 + 30) s
 
     summary = maintain_warehouse(catalog, table.io, cfg(), patience=wait)
 
-    assert (summary.tables, summary.errors) == (2, 2)
+    assert (summary.tables, summary.errors) == (3, 3)
     assert all(r.error.startswith("load failed") for r in summary.table_results)
-    assert catalog.calls["load_table"] == 3 + 1
-    assert slept == [15, 30]
+    assert catalog.calls["load_table"] == 3 + 3 + 1
+    assert slept == [15, 30, 15, 30]
 
 
 def test_the_sleep_budget_is_per_run_not_per_read(cfg):
     """A catalog that flaps on every read must not cost a round per table."""
-    wait, slept = patience(cfg, attempts=3)  # budget: 15 + 30 s
+    wait, slept = patience(cfg, attempts=3)  # budget: 2 x (15 + 30) s
     flaps = {"n": 0}
 
     def flapping():
@@ -106,13 +107,13 @@ def test_the_sleep_budget_is_per_run_not_per_read(cfg):
             raise ServiceUnavailableError("down")
         return "up"
 
-    for _ in range(3):
+    for _ in range(6):
         assert wait.call("read", flapping) == "up"
-    assert slept == [15, 15, 15]
-    # 45 s spent: the next read that fails is asked once.
+    assert slept == [15] * 6
+    # 90 s spent: the next read that fails is asked once.
     with pytest.raises(ServiceUnavailableError):
         wait.call("read", flapping)
-    assert slept == [15, 15, 15]
+    assert slept == [15] * 6
 
 
 @pytest.mark.parametrize(
