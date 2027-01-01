@@ -74,6 +74,8 @@ class Config:
     rewrite_chunk_bytes: int
     commit_max_attempts: int
     commit_retry_backoff_seconds: float
+    catalog_max_attempts: int
+    catalog_retry_backoff_seconds: float
 
     # --- Snapshot-expiry knobs (the customer-visible time-travel window) ---
     max_snapshot_age_ms: int
@@ -166,6 +168,23 @@ def load_config() -> Config:
         commit_max_attempts=int(os.environ.get("COMMIT_MAX_ATTEMPTS", "5")),
         commit_retry_backoff_seconds=float(
             os.environ.get("COMMIT_RETRY_BACKOFF_SECONDS", "15")
+        ),
+        # The same patience for the walk's catalog *reads* (the catalog's own
+        # start, namespace and table listings, each table's load), which are
+        # idempotent: a retry re-asks a question and writes nothing. The
+        # wait-for-catalog gate only proves the catalog answered before the
+        # run; on 2026-12-31 a box stalled two minutes into the run, the
+        # authorizer behind the catalog stopped answering (503) and the token
+        # endpoint flapped 502/503 for about three minutes, and both attempts
+        # of the Job failed — one retry 90 s later landed in the same bad
+        # minutes. Bounded like the commit retry, and for the same reason
+        # (concurrencyPolicy Forbid), and per run: all reads together sleep at
+        # most two full rounds of these backoffs (~7.5 min), so a catalog that
+        # is really gone (or flaps on every read) costs that once, not once
+        # per table, and an early blip leaves a full round for a later one.
+        catalog_max_attempts=int(os.environ.get("CATALOG_MAX_ATTEMPTS", "5")),
+        catalog_retry_backoff_seconds=float(
+            os.environ.get("CATALOG_RETRY_BACKOFF_SECONDS", "15")
         ),
         max_snapshot_age_ms=int(
             os.environ.get("MAX_SNAPSHOT_AGE_MS", str(7 * 24 * 3600 * 1000))

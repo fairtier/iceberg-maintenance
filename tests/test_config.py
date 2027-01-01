@@ -34,6 +34,8 @@ def test_defaults_match_chart(monkeypatch):
     assert cfg.rewrite_chunk_bytes == 128 * MIB
     assert cfg.commit_max_attempts == 5
     assert cfg.commit_retry_backoff_seconds == 15
+    assert cfg.catalog_max_attempts == 5
+    assert cfg.catalog_retry_backoff_seconds == 15
     assert cfg.max_snapshot_age_ms == 7 * 24 * 3600 * 1000
     assert cfg.min_snapshots_to_keep == 5
     # The sweep ships measuring, not deleting — arming it is a per-box decision

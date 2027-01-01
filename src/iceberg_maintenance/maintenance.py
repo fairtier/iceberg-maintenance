@@ -187,15 +187,22 @@ def release_memory() -> None:
         log.debug("pyarrow release_unused failed (ignored)", exc_info=True)
 
 
-def all_namespaces(catalog):
+def all_namespaces(catalog, patience: "CatalogPatience | None" = None):
     """Namespaces at every depth (Lakekeeper allows nesting; dlt stays flat)."""
+    ask = patience.call if patience else _ask_once
     out = []
-    stack = list(catalog.list_namespaces())
+    stack = list(ask("list namespaces", catalog.list_namespaces))
     while stack:
         ns = stack.pop()
         out.append(ns)
-        stack.extend(catalog.list_namespaces(ns))
+        stack.extend(
+            ask(f"list namespaces in {'.'.join(ns)}", catalog.list_namespaces, ns)
+        )
     return out
+
+
+def _ask_once(_what: str, fn: Callable, *args):
+    return fn(*args)
 
 
 def stream_batches(scan, tasks, deletes=None):
@@ -653,6 +660,53 @@ _UNAVAILABLE_CATALOG = (
     # before believing anything.
     CommitStateUnknownException,
 )
+
+
+class CatalogPatience:
+    """Bounded retries for the run's catalog reads when the catalog is merely
+    unavailable (`_UNAVAILABLE_CATALOG`: nothing answered, a 503, another 5xx).
+
+    Reads only — the catalog's own start (config and token), the namespace and
+    table listings, each table's load. They are idempotent, so retrying one
+    re-asks a question and writes nothing; commits keep their own retry
+    (`commit_swap`), a 4xx is never retried, and the orphan sweep's pre-delete
+    re-check deliberately does not come through here (no answer there must
+    still delete nothing). A read gets up to `catalog_max_attempts` attempts
+    with a doubling backoff from `catalog_retry_backoff_seconds`, but the
+    sleeping is budgeted **per run**: two full rounds of those backoffs (2 x
+    (15 + 30 + 60 + 120) s by default) for all reads together, so one early
+    blip still leaves a full round for a later outage, and a catalog that is
+    really gone, or flaps on every read, costs that once rather than once per
+    table; after it, each read is asked once.
+    """
+
+    def __init__(self, cfg: Config, sleep: Callable[[float], None] | None = None):
+        self.attempts = max(cfg.catalog_max_attempts, 1)
+        self.backoff = cfg.catalog_retry_backoff_seconds
+        self.budget = 2 * sum(self.backoff * 2**i for i in range(self.attempts - 1))
+        self.slept = 0.0
+        self._sleep = time.sleep if sleep is None else sleep
+
+    def call(self, what: str, fn: Callable, *args, **kwargs):
+        for attempt in range(1, self.attempts + 1):
+            try:
+                return fn(*args, **kwargs)
+            except _UNAVAILABLE_CATALOG as exc:
+                delay = self.backoff * 2 ** (attempt - 1)
+                if attempt == self.attempts or self.slept + delay > self.budget:
+                    raise
+                log.warning(
+                    "%s: catalog unavailable on attempt %d/%d (%s: %s) — retrying in %.0fs",
+                    what,
+                    attempt,
+                    self.attempts,
+                    type(exc).__name__,
+                    exc,
+                    delay,
+                )
+                self.slept += delay
+                self._sleep(delay)
+        raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _swap_already_landed(table, data_files) -> bool:
@@ -1532,17 +1586,25 @@ class RunSummary:
 
 
 def maintain_warehouse(
-    catalog, s3_io, cfg: Config, summary: RunSummary | None = None
+    catalog,
+    s3_io,
+    cfg: Config,
+    summary: RunSummary | None = None,
+    patience: CatalogPatience | None = None,
 ) -> RunSummary:
     """Compact + expire every table in the warehouse.
 
     `summary` is filled as the run goes, so a caller that passes its own still
     has the tables done so far when the walk itself raises (the catalog
-    stops answering a listing): that is what a failed run's report carries.
+    stops answering a listing past `patience`): that is what a failed run's
+    report carries.
     """
     summary = RunSummary() if summary is None else summary
-    for ns in all_namespaces(catalog):
-        for ident in catalog.list_tables(ns):
+    patience = CatalogPatience(cfg) if patience is None else patience
+    for ns in all_namespaces(catalog, patience):
+        for ident in patience.call(
+            f"list tables in {'.'.join(ns)}", catalog.list_tables, ns
+        ):
             summary.tables += 1
             name = ".".join(ident)
             telemetry.tables_scanned.add(1)
@@ -1556,7 +1618,9 @@ def maintain_warehouse(
                 started = time.monotonic()
                 try:
                     with tracer.start_as_current_span("iceberg.catalog.load_table"):
-                        table = catalog.load_table(ident)
+                        table = patience.call(
+                            f"{name}: load", catalog.load_table, ident
+                        )
                 except Exception as exc:
                     log.exception("%s: load failed", name)
                     summary.errors += 1
@@ -1752,7 +1816,10 @@ def main() -> int:
     summary = RunSummary()
     try:
         with tracer.start_as_current_span("iceberg.maintenance.run") as run_span:
-            catalog = load_catalog(
+            patience = CatalogPatience(cfg)
+            catalog = patience.call(
+                "catalog",
+                load_catalog,
                 "box",
                 **{
                     "type": "rest",
@@ -1764,7 +1831,7 @@ def main() -> int:
             )
             s3_io = direct_s3_io(cfg)
 
-            maintain_warehouse(catalog, s3_io, cfg, summary)
+            maintain_warehouse(catalog, s3_io, cfg, summary, patience)
             run.walked = True
             run_outcome = "errors" if summary.errors else "ok"
             run_span.set_attributes(
